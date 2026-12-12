@@ -94,6 +94,9 @@ $state = [PSCustomObject]@{
     JobsTask    = $null
     Fails       = 0
     ClaudeHold  = ''
+    Finished    = @()
+    Failed      = @()
+    LastSummary = [datetime]::MinValue
 }
 
 function Get-FilmName([string]$path) {
@@ -142,16 +145,21 @@ function Update-FromJobs([string]$json) {
     $jobs = @($json | ConvertFrom-Json | ForEach-Object { $_ })
     $running = @($jobs | Where-Object { $_.status -eq 'running' -or $_.status -eq 'rendering' })
     $state.Active = $running
-    # Announce anything we saw running that has now finished or failed.
+    # Collect what finished since the last poll. Pop-ups are batched (see
+    # Send-JobSummary): one per job turned a burst of quick jobs into a
+    # stream of notifications.
     foreach ($id in @($state.Known.Keys)) {
         $j = $jobs | Where-Object { $_.id -eq $id } | Select-Object -First 1
         if ($j -and $j.status -in 'completed', 'rendered', 'failed', 'cancelled') {
-            $what = "$(Get-EngineLabel $j) - $(Get-FilmName $j.mediaPath)"
-            if ($j.status -eq 'failed') {
-                $why = ("$($j.error)" -split "`n")[0]
-                Show-Balloon 'Job failed' "$what`n$why" 'Warning'
-            } elseif ($j.status -ne 'cancelled') {
-                Show-Balloon 'Job finished' "$what`n$($j.stage)"
+            # Re-apply jobs are instant bookkeeping: never worth a pop-up.
+            if (-not $j.options.reapply -and $j.status -ne 'cancelled') {
+                $what = "$(Get-EngineLabel $j) - $(Get-FilmName $j.mediaPath)"
+                if ($j.status -eq 'failed') {
+                    $why = ("$($j.error)" -split "`n")[0]
+                    $state.Failed += "$what`: $why"
+                } else {
+                    $state.Finished += $what
+                }
             }
             $state.Known.Remove($id)
         } elseif (-not $j) {
@@ -159,6 +167,27 @@ function Update-FromJobs([string]$json) {
         }
     }
     foreach ($j in $running) { $state.Known[$j.id] = $true }
+    Send-JobSummary
+}
+
+function Send-JobSummary {
+    # At most one job pop-up a minute, summarising everything since the last.
+    $n = $state.Finished.Count + $state.Failed.Count
+    if ($n -eq 0) { return }
+    if (((Get-Date) - $state.LastSummary).TotalSeconds -lt 60) { return }
+    if ($n -eq 1 -and $state.Failed.Count -eq 1) {
+        Show-Balloon 'Job failed' $state.Failed[0] 'Warning'
+    } elseif ($n -eq 1) {
+        Show-Balloon 'Job finished' $state.Finished[0]
+    } else {
+        $title = "$($state.Finished.Count) job(s) finished" + $(if ($state.Failed.Count) { ", $($state.Failed.Count) failed" } else { '' })
+        $lines = @($state.Failed | Select-Object -First 2) + @($state.Finished | Select-Object -First 2)
+        $kind = if ($state.Failed.Count) { 'Warning' } else { 'Info' }
+        Show-Balloon $title (($lines -join "`n") + $(if ($n -gt $lines.Count) { "`n...and $($n - $lines.Count) more" } else { '' })) $kind
+    }
+    $state.Finished = @()
+    $state.Failed = @()
+    $state.LastSummary = Get-Date
 }
 
 function Invoke-Poll {
@@ -239,6 +268,11 @@ if ($SelfTest) {
     Invoke-Poll
     $deadline = (Get-Date).AddSeconds(12)
     while ((Get-Date) -lt $deadline -and $state.HealthTask -and -not $state.HealthTask.IsCompleted) { Start-Sleep -Milliseconds 200 }
+    Invoke-Poll
+    while ((Get-Date) -lt $deadline -and $state.JobsTask -and -not $state.JobsTask.IsCompleted) { Start-Sleep -Milliseconds 200 }
+    Invoke-Poll
+    # A second jobs read, so finishes between polls are exercised too.
+    while ((Get-Date) -lt $deadline -and $state.JobsTask -and -not $state.JobsTask.IsCompleted) { Start-Sleep -Milliseconds 200 }
     Invoke-Poll
     while ((Get-Date) -lt $deadline -and $state.JobsTask -and -not $state.JobsTask.IsCompleted) { Start-Sleep -Milliseconds 200 }
     Invoke-Poll
