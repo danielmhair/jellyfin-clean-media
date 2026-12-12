@@ -88,8 +88,17 @@ class WhisperEngine(EngineAdapter):
         """
         import subprocess
 
+        import hashlib
+        import tempfile
+
+        from ..ffprogress import run_ffmpeg
+
         expected_s = media_duration(media_path)
-        wav_path = media_path.with_name(media_path.stem + ".cleanmedia-audio.wav")
+        # The WAV goes to local temp, never beside the film: on a network
+        # share that would be a slow write of a few hundred MB, then a slow
+        # read back for transcription.
+        tag = hashlib.sha1(str(media_path).encode("utf-8")).hexdigest()[:12]
+        wav_path = Path(tempfile.gettempdir()) / f"cleanmedia-{tag}-audio.wav"
 
         def ffmpeg_extract(dst: Path, start_s: float = 0.0) -> None:
             cmd = ["ffmpeg", "-v", "error", "-y"]
@@ -101,11 +110,13 @@ class WhisperEngine(EngineAdapter):
                 "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
                 str(dst),
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode != 0:
-                raise RuntimeError(
-                    f"ffmpeg audio extraction failed: {proc.stderr.strip()}"
-                )
+            # Reads the whole film; over a share that's minutes, so say how far.
+            code, stderr = run_ffmpeg(
+                cmd, media_path, progress, "reading audio from the film",
+                0.0, 0.01, duration_s=expected_s or None, offset_s=start_s,
+            )
+            if code != 0:
+                raise RuntimeError(f"ffmpeg audio extraction failed: {stderr.strip()}")
 
         def stitch_past_break(first_s: float) -> None:
             remainder = wav_path.with_name(wav_path.stem + ".part2.wav")
@@ -273,22 +284,31 @@ class WhisperEngine(EngineAdapter):
                 transcript = cached
                 progress(0.9, "using cached transcript")
         if transcript is None:
-            # Decode from a local copy when the media is a large file on the
-            # flaky share: a full-film read there drops before it finishes and a
-            # from-scratch retry may never get a clean pass, so stage it first
-            # (worker/staging.py). The transcript sidecar stays keyed to the
-            # original media_path; only the decode reads the staged copy.
-            with local_media(media_path, progress) as decode_path:
-                audio_path = self._extract_audio(decode_path, progress)
-                try:
-                    transcript = self._transcribe(
-                        audio_path,
-                        model_name,
-                        progress,
-                        vad_filter=bool(options.get("vadFilter", False)),
-                    )
-                finally:
-                    audio_path.unlink(missing_ok=True)
+            # Read the audio straight from the share (with progress); staging
+            # the whole film to local disk first (worker/staging.py) is now
+            # only the fallback, when the direct read fails. The transcript
+            # sidecar stays keyed to the original media_path either way.
+            try:
+                audio_path = self._extract_audio(media_path, progress)
+            except Exception as exc:  # noqa: BLE001
+                # A cancel or schedule pause (raised through progress) must
+                # stop here, never fall back to a second, slower read.
+                if type(exc).__name__ in ("JobCancelled", "JobPaused"):
+                    raise
+                if not str(media_path).startswith("\\\\"):
+                    raise
+                progress(0.0, f"reading from the NAS failed ({str(exc)[:80]}); retrying from a local copy")
+                with local_media(media_path, progress) as decode_path:
+                    audio_path = self._extract_audio(decode_path, progress)
+            try:
+                transcript = self._transcribe(
+                    audio_path,
+                    model_name,
+                    progress,
+                    vad_filter=bool(options.get("vadFilter", False)),
+                )
+            finally:
+                audio_path.unlink(missing_ok=True)
             transcript_path.write_text(
                 json.dumps(transcript, indent=1), encoding="utf-8"
             )

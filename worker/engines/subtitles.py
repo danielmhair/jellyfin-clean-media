@@ -49,16 +49,25 @@ def find_text_subtitle_stream(media_path: Path, language: str = "eng") -> Option
     return candidates[0]["index"]
 
 
-def extract_srt(media_path: Path, stream_index: int, out_path: Path) -> Path:
-    proc = subprocess.run(
-        [
-            "ffmpeg", "-v", "error", "-y", "-i", str(media_path),
-            "-map", f"0:{stream_index}", "-c:s", "srt", str(out_path),
-        ],
-        capture_output=True, text=True, errors="replace",
+def extract_srt(
+    media_path: Path,
+    stream_index: int,
+    out_path: Path,
+    progress=None,
+    lo: float = 0.2,
+    hi: float = 0.38,
+) -> Path:
+    """Copy a text subtitle track out to an .srt. Reads the whole film (the
+    subtitle packets are spread through it), so it reports progress."""
+    from ..ffprogress import run_ffmpeg
+
+    code, stderr = run_ffmpeg(
+        ["ffmpeg", "-v", "error", "-y", "-i", str(media_path),
+         "-map", f"0:{stream_index}", "-c:s", "srt", str(out_path)],
+        media_path, progress, "reading subtitles from the film", lo, hi,
     )
-    if proc.returncode != 0 or not out_path.exists():
-        raise RuntimeError(f"subtitle extraction failed:\n{proc.stderr[-1000:]}")
+    if code != 0 or not out_path.exists():
+        raise RuntimeError(f"subtitle extraction failed:\n{stderr[-1000:]}")
     return out_path
 
 

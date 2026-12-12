@@ -102,7 +102,7 @@ class SubtitleEngine(EngineAdapter):
         if stream is not None:
             out = media_path.with_name(f"{media_path.stem}.{language}.srt")
             progress(0.2, f"extracting subtitle stream {stream}")
-            extract_srt(media_path, stream, out)
+            extract_srt(media_path, stream, out, progress)
             return parse_srt(out), out
 
         # Most DVD rips carry only bitmap subtitles. OCR still beats ASR on
