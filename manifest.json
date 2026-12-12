@@ -9,6 +9,14 @@
     "imageUrl": "",
     "versions": [
       {
+        "version": "0.2.36.0",
+        "changelog": "- DVD (image) subtitles are read with OCR several frames at a time (about 6 times faster), and the subtitle pass now shows how far it has got while it reads the film, instead of sitting on one percentage for many minutes.",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://raw.githubusercontent.com/danielmhair/jellyfin-clean-media/main/plugin/releases/clean-media-0.2.36.0.zip",
+        "checksum": "6d477f7e220f54c33db24d7076e4b2f5",
+        "timestamp": "2026-12-12T22:14:28"
+      },
+      {
         "version": "0.2.35.0",
         "changelog": "- The subtitle pass on films with DVD (image) subtitles starts in under a second instead of first reading the whole film just to pick the right track. On a slow network share that saved about 20 minutes per film.",
         "targetAbi": "10.11.0.0",

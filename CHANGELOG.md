@@ -11,6 +11,10 @@ New entries are added automatically by the release workflow from the notes in
 [Releases page](../../releases) and in `manifest.json`.
 
 <!-- releases -->
+## 0.2.36.0 — 2026-12-12
+
+- DVD (image) subtitles are read with OCR several frames at a time (about 6 times faster), and the subtitle pass now shows how far it has got while it reads the film, instead of sitting on one percentage for many minutes.
+
 ## 0.2.35.0 — 2026-12-12
 
 - The subtitle pass on films with DVD (image) subtitles starts in under a second instead of first reading the whole film just to pick the right track. On a slow network share that saved about 20 minutes per film.
