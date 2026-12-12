@@ -666,7 +666,10 @@ class VLMEngine(EngineAdapter):
             # Verdicts are only comparable within one model and prompt.
             # Resuming across a model change would silently blend a weak
             # model's judgements into a strong model's run.
-            if saved.get("model") == model and saved.get("prompt") == _prompt_digest(prompt):
+            # A re-apply only re-reads what this film's last scan observed —
+            # it never adds new answers to them, so a model or prompt change
+            # since doesn't matter (and is the usual reason to re-apply).
+            if reapply or (saved.get("model") == model and saved.get("prompt") == _prompt_digest(prompt)):
                 observed = dict(saved.get("observed") or {})
                 for idx, hit in (saved.get("hits") or {}).items():
                     # Checkpoints from before every frame was kept: carry over

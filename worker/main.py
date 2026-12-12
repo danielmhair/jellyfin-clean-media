@@ -899,6 +899,12 @@ def _reapply_film(media: Path) -> list[dict]:
             if k not in ("restart", "forceTranscribe", "reapply")
         }
         options["reapply"] = True
+        if engine == "vlm":
+            # Re-apply reads the observations of the scan that actually ran.
+            # Jobs from before the backend option existed were local scans;
+            # without this, the current default (Claude) was filled in and
+            # the re-apply looked for observations that were never made.
+            options["backend"] = prior.options.get("backend") or "local"
         try:
             job = jobs.submit(JobCreate(mediaPath=str(media), engine=engine, options=options))
             queued.append({"engine": engine, "jobId": job.id})

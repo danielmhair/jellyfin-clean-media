@@ -177,3 +177,38 @@ def test_credit_hold_stops_claude_jobs_until_resume(tmp_path):
     assert q.cloud_hold() is None
     assert q._select_runnable("cloud") is not None
     q.set_paused(True)
+
+
+def test_reapply_reads_a_local_scan_even_when_claude_is_the_default(tmp_path, monkeypatch):
+    """Regression: films scanned locally (before the backend option existed)
+    failed to re-apply once Claude became the default backend."""
+    from worker.engines import vlm_engine
+
+    worker_settings.set_settings(worker_settings.WorkerSettings(visionBackend="claude"))
+    media, cache = _film(tmp_path, n=2)
+    media.with_name(media.stem + ".vlm-progress.json").write_text(json.dumps({
+        "model": vlm_engine.DEFAULT_MODEL, "prompt": "an-older-prompt",
+        "observed": {"1:1.50": {"o": ["female_topless"], "d": "old"}},
+        "done": ["0:0.50", "1:1.50"],
+    }))
+    eng = VLMEngine()
+    monkeypatch.setattr(eng, "_ask", lambda *a, **k: pytest.fail("no scan"))
+    tl, _ = eng.analyze(media, "fp", {"shots": str(cache), "minSamples": 1, "backend": "local",
+                                      "host": "http://x:1", "reapply": True}, lambda f, s: None)
+    assert [s.category for s in tl.segments] == ["nudity"]
+
+
+def test_reapply_job_keeps_the_films_scan_backend(tmp_path, monkeypatch):
+    import worker.main as main
+
+    worker_settings.set_settings(worker_settings.WorkerSettings(visionBackend="claude"))
+    media = tmp_path / "Some Film (2010).mkv"
+    media.write_bytes(b"x")
+    store = Store(db_path=tmp_path / "jobs.db")
+    q = JobQueue(store, allowed_fn=lambda now: True, poll_s=0.01)
+    q.set_paused(True)
+    store.save_job(Job(id="old", mediaPath=str(media), engine="vlm", status=JobStatus.completed, options={}))
+    monkeypatch.setattr(main, "jobs", q)
+    queued = main._reapply_film(media)
+    job = store.get_job(queued[0]["jobId"])
+    assert job.options["backend"] == "local" and job.options["reapply"] is True
