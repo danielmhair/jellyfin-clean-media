@@ -11,6 +11,11 @@ New entries are added automatically by the release workflow from the notes in
 [Releases page](../../releases) and in `manifest.json`.
 
 <!-- releases -->
+## 0.2.38.0 — 2026-12-12
+
+- The tray icon no longer floods you with pop-ups: job notifications are combined into at most one a minute ("5 jobs finished, 1 failed…"), and instant re-apply jobs don't notify at all. The worker going offline and Claude pausing still notify straight away.
+- Every pass that reads a whole film now shows how far it has got ("reading subtitles from the film: 43% of 5.4 GB"), so a slow network read no longer looks frozen. The speech pass reads the audio straight from the network share instead of copying the whole film to local disk first (the copy is now only a fallback if the direct read fails).
+
 ## 0.2.37.0 — 2026-12-12
 
 - Fixed "Re-apply filters" failing on films whose visual pass ran on the local model before Claude was the default ("no saved frame observations"). Re-apply now reads whatever the film's own last scan saved.

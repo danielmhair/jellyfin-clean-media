@@ -1,4 +1,1 @@
 <!-- Next plugin release changelog. Claude Code writes the user-facing notes here with each plugin change; the release workflow uses it as the changelog, then resets this file. Empty => the release falls back to the commit message. -->
-
-- The tray icon no longer floods you with pop-ups: job notifications are combined into at most one a minute ("5 jobs finished, 1 failed…"), and instant re-apply jobs don't notify at all. The worker going offline and Claude pausing still notify straight away.
-- Every pass that reads a whole film now shows how far it has got ("reading subtitles from the film: 43% of 5.4 GB"), so a slow network read no longer looks frozen. The speech pass reads the audio straight from the network share instead of copying the whole film to local disk first (the copy is now only a fallback if the direct read fails).

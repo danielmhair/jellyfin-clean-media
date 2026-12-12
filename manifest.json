@@ -9,6 +9,14 @@
     "imageUrl": "",
     "versions": [
       {
+        "version": "0.2.38.0",
+        "changelog": "- The tray icon no longer floods you with pop-ups: job notifications are combined into at most one a minute (\"5 jobs finished, 1 failed\u2026\"), and instant re-apply jobs don't notify at all. The worker going offline and Claude pausing still notify straight away.\n- Every pass that reads a whole film now shows how far it has got (\"reading subtitles from the film: 43% of 5.4 GB\"), so a slow network read no longer looks frozen. The speech pass reads the audio straight from the network share instead of copying the whole film to local disk first (the copy is now only a fallback if the direct read fails).",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://raw.githubusercontent.com/danielmhair/jellyfin-clean-media/main/plugin/releases/clean-media-0.2.38.0.zip",
+        "checksum": "fdc2750e7d9f4d8cd12cd4a47ca3c560",
+        "timestamp": "2026-12-12T22:31:19"
+      },
+      {
         "version": "0.2.37.0",
         "changelog": "- Fixed \"Re-apply filters\" failing on films whose visual pass ran on the local model before Claude was the default (\"no saved frame observations\"). Re-apply now reads whatever the film's own last scan saved.",
         "targetAbi": "10.11.0.0",
