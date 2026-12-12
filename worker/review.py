@@ -2009,6 +2009,8 @@ const MEDIA = __MEDIA_JSON__;
 const PAD = __PAD__;
 const RUNTIME_MS = __RUNTIME_MS__;
 let SEGS = __SEGS_JSON__;
+// The full filter list (worker/filters.py): label, colour, glyph, severity.
+const FILTERS = __FILTERS_JSON__;
 
 // ---------- category system (mirrors worker/policy.py severity order) ----------
 const CAT = {
@@ -2016,11 +2018,15 @@ const CAT = {
   suggestive:{g:'◐',sev:2}, violence:{g:'⚔',sev:3}, gore:{g:'✦',sev:5},
   profanity:{g:'“”',sev:1}, manual:{g:'✎',sev:0}, needs_review:{g:'?',sev:1},
 };
-const CATEGORIES=['profanity','suggestive','intense_kissing','sexual_activity','nudity','violence','gore','manual'];
-const VISUAL_CATS=['nudity','sexual_activity','intense_kissing','suggestive','violence','gore','needs_review'];
+// Every category in the catalog, plus the page's own hand-picked glyphs above.
+FILTERS.forEach(f=>{if(!CAT[f.id])CAT[f.id]={g:f.glyph,sev:f.severity};});
+const CATEGORIES=FILTERS.map(f=>f.id);
+const VISUAL_CATS=FILTERS.filter(f=>f.source==='visual'&&f.id!=='manual').map(f=>f.id);
+const FCOLOR=Object.fromEntries(FILTERS.map(f=>[f.id,f.color]));
+const FLABEL=Object.fromEntries(FILTERS.map(f=>[f.id,f.label]));
 function isVisual(s){return s.engine==='vlm'||s.engine==='pureframe'||VISUAL_CATS.includes(s.category);}
-const catColor = c => getComputedStyle(document.documentElement).getPropertyValue('--c-'+c).trim() || '#8b98a5';
-const TENTATIVE=['suggestive','needs_review'];
+const catColor = c => getComputedStyle(document.documentElement).getPropertyValue('--c-'+c).trim() || FCOLOR[c] || '#8b98a5';
+const TENTATIVE=FILTERS.filter(f=>f.tentative).map(f=>f.id);
 
 // action → region look (skip works live; mute/voice/blur are render-only)
 const C_ACT={
@@ -3198,6 +3204,7 @@ function AI_draw(){
     ${conf.length?`<button id="ai-cutconf" title="Mark every undecided finding the checker confirmed as Cut out">✂ Cut ${conf.length} confirmed</button>`:''}
     ${rej.length?`<button id="ai-leaverej" title="Mark every undecided finding the checker rejected as Leave in">👁 Leave ${rej.length} rejected</button>`:''}
     <button id="ai-guide-t" title="What a parents' guide says is in this film — given to Claude as background">📋 Guide notes${AI.guide&&AI.guide.text?' ✓':''}</button>
+    <button id="ai-reapply" title="Re-derive this film's findings from what was already seen and read, with the filters as they are now. Free: nothing is sent to Claude.">↻ Re-apply filters</button>
     <span class="ai-meta">spent on this film: <b>${aiMoney(d.spentUsd)}</b> · cap ${aiMoney(d.maxUsdPerFilm)}</span></div>`;
   if(noKey)h+=`<div class="ai-warn" style="margin-top:6px">No Claude API key yet — add one on the plugin's Advanced tab (Claude section). Nothing is sent until you press a button here.</div>`;
   h+=`<div id="ai-jobs">${AI_jobsHtml(jobs)}</div>`;
@@ -3218,6 +3225,11 @@ function AI_draw(){
   on('ai-sweep',()=>{
     if(!confirm(`Ask ${vmodel(e.verifyModel)} to read all of this film's dialogue for words the word list missed?\n\nEstimated cost: ${aiMoney(e.dialogueUsd)}. New words are added as undecided findings for you to review.`))return;
     AI_submit({engine:'dialogue',options:{}});});
+  on('ai-reapply',async()=>{
+    try{const r=await fetch(aiQ('/api/reapply'),{method:'POST'});const d=await r.json();
+      const n=(d.queued||[]).filter(q=>q.jobId).length;
+      alert(n?`Re-applying the current filters (${n} job${n===1?'':'s'}) — free, no new scan. The list updates when it finishes.`:'Nothing to re-apply yet: run a frame scan or a missed-word sweep on this film first.');
+      AI_load();}catch(e){alert('Could not reach the worker.');}});
   on('ai-cutconf',()=>AI_bulk(conf.map(s=>s.id),true,`Mark ${conf.length} confirmed finding(s) as Cut out?`));
   on('ai-leaverej',()=>AI_bulk(rej.map(s=>s.id),false,`Mark ${rej.length} rejected finding(s) as Leave in?`));
   on('ai-guide-t',async()=>{AI.guideOpen=!AI.guideOpen;if(AI.guideOpen&&!AI.guide){try{AI.guide=await (await fetch(aiQ('/api/guide'))).json();}catch(e){AI.guide={text:'',links:{}};}}AI_draw();});
@@ -3239,7 +3251,7 @@ function AI_jobsHtml(jobs){
   else if(recent&&recent.status==='completed'&&!jobs.some(aiLive))h+=`<div class="vnote" style="margin-top:6px">Last ${AI_label(recent).toLowerCase()}: ${esc(recent.stage||'done')}</div>`;
   return h;
 }
-function AI_label(j){return ({verify:'Double-check',dialogue:'Missed-word sweep',vlm:'Frame scan'})[j.engine]||j.engine;}
+function AI_label(j){return (j.options&&j.options.reapply?'Re-apply · ':'')+(({verify:'Double-check',dialogue:'Missed-word sweep',vlm:'Frame scan'})[j.engine]||j.engine);}
 function AI_drawJobsOnly(){const el=document.getElementById('ai-jobs');if(el&&AI.d){el.innerHTML=AI_jobsHtml(AI.d.jobs||[]);AI_wireJobs();}}
 function AI_wireJobs(){
   document.querySelectorAll('#D-ai [data-aicancel]').forEach(b=>b.onclick=async()=>{b.disabled=true;
@@ -3273,6 +3285,7 @@ def render_page(media: Path, timeline: Timeline) -> str:
         .replace("__MEDIA_JSON__", json.dumps(str(media)))
         .replace("__PAD__", f"{CLIP_PAD_S:.0f}")
         .replace("__RUNTIME_MS__", str(media_runtime_ms(media, timeline)))
+        .replace("__FILTERS_JSON__", json.dumps(__import__("worker.filters", fromlist=["catalog"]).catalog()))
         .replace(
             "__SEGS_JSON__",
             json.dumps([s.model_dump() for s in timeline.segments]),

@@ -13,6 +13,7 @@ track, so subtitles are dropped when a skip is present.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import time
 import subprocess
@@ -197,7 +198,11 @@ def render(
     progress: ProgressCb,
     use_nvenc: bool = True,
     duration_s: Optional[float] = None,
+    stage_output: bool = True,
 ) -> Path:
+    """Render a clean copy. ``stage_output=False`` writes straight into the
+    target folder (still under a ``.cm-partial`` name, swapped in only when
+    complete) instead of rendering to local disk and copying it over after."""
     approved = [s for s in timeline.segments if s.approved is not False]
     voice = [s for s in approved if s.recommendedAction == "voice"]
 
@@ -232,7 +237,7 @@ def render(
     try:
         return _run_render(
             media_path, timeline, output_path, progress, use_nvenc, duration_s,
-            audio_path, audio_sr, audio_ch,
+            audio_path, audio_sr, audio_ch, stage_output,
         )
     finally:
         if audio_path is not None:
@@ -249,6 +254,7 @@ def _run_render(
     audio_path: Optional[Path],
     audio_sr: Optional[int],
     audio_ch: Optional[int],
+    stage_output: bool = True,
 ) -> Path:
     # Rendering over an existing clean copy is routine — you find a missed word
     # while watching the clean version and re-render from it — but ffmpeg's -y
@@ -270,7 +276,7 @@ def _run_render(
     # a read — but ffmpeg cannot resume a dropped write. local_output() is a
     # no-op for a local output_path, so nothing changes for tests/local media.
     try:
-        with local_output(output_path, progress) as write_path:
+        with (local_output(output_path, progress) if stage_output else contextlib.nullcontext(output_path)) as write_path:
             cmd, n_blur, n_mute = build_command(
                 media_path, timeline, write_path, use_nvenc=use_nvenc, duration_s=duration_s,
                 audio_path=audio_path, audio_sr=audio_sr, audio_ch=audio_ch,

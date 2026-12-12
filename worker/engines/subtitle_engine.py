@@ -33,7 +33,7 @@ from typing import Any, Optional
 from ..models import Segment, Timeline
 from .base import EngineAdapter, ProgressCb
 from .mute_render import render_muted
-from .profanity import Hit, is_profane, merge_hits, normalize, resolve_flags
+from .profanity import Hit, is_profane, merge_hits, normalize, resolve_flags, word_category
 from .subtitles import (
     Cue,
     extract_srt,
@@ -331,7 +331,7 @@ class SubtitleEngine(EngineAdapter):
                     id=i + 1,
                     startMs=h.startMs,
                     endMs=h.endMs,
-                    category="profanity",
+                    category=word_category(h.word),
                     confidence=h.confidence,
                     engine=self.name,
                     recommendedAction="mute",

@@ -95,12 +95,39 @@ def test_sweep_adds_only_missed_words_timed_to_the_spoken_word(tmp_path, monkeyp
     assert "God, Jesus" in sent[0][0]  # blasphemy on in settings → asked for
 
 
-def test_blasphemy_is_not_requested_when_the_family_allows_it(tmp_path, monkeypatch):
+def test_every_category_is_read_and_the_ticks_decide(tmp_path, monkeypatch):
+    """The read always asks for everything; a filter that is off just doesn't
+    become a finding — and re-applying later needs no new read."""
     media = _film(tmp_path)
     systems = []
-    monkeypatch.setattr(cloud, "ask_json", lambda m, system, *a, **k: systems.append(system) or {"found": []})
-    DialogueEngine().analyze(media, "fp", {}, _P())
-    assert "Do NOT report God/Jesus/Christ" in systems[0]
+    found = [
+        {"line": "S2", "word": "God", "speech_word": "gosh", "kind": "blasphemy", "note": "exclamation"},
+        {"line": "S3", "word": "screw you", "speech_word": "", "kind": "profanity", "note": "insult"},
+    ]
+    monkeypatch.setattr(cloud, "ask_json", lambda m, system, *a, **k: systems.append(system) or {"found": found})
+    tl, _ = DialogueEngine().analyze(media, "fp", {}, _P())  # blasphemy off by default
+    assert "blasphemy:" in systems[0] and "implied_sex" in systems[0]
+    assert [s.category for s in tl.segments] == ["profanity"]
+
+    # Tick blasphemy on, re-apply: from the saved read, no new request.
+    worker_settings.set_settings(worker_settings.WorkerSettings(filters={"blasphemy": True}))
+    monkeypatch.setattr(cloud, "ask_json", lambda *a, **k: pytest.fail("re-apply must not read again"))
+    tl, _ = DialogueEngine().analyze(media, "fp", {"reapply": True}, _P())
+    assert sorted(s.category for s in tl.segments) == ["blasphemy", "profanity"]
+
+
+def test_reapply_without_a_saved_read_says_so(tmp_path):
+    media = _film(tmp_path)
+    with pytest.raises(RuntimeError, match="Find missed words"):
+        DialogueEngine().analyze(media, "fp", {"reapply": True}, _P())
+
+
+def test_word_list_findings_get_their_own_category():
+    from worker.engines.profanity import word_category
+
+    assert word_category("God") == "blasphemy"
+    assert word_category("stupid") == "crude_language"
+    assert word_category("damn") == "profanity"
 
 
 def test_sweep_needs_a_transcript(tmp_path):

@@ -55,6 +55,34 @@ from .store import Store, media_fingerprint
 log = get_logger("queue")
 
 
+#: A pass waits while any of these is still queued or running for the same
+#: film: the missed-word sweep reads both transcripts, and the double-check
+#: checks what every other pass found.
+_DEPENDS_ON: dict[str, tuple[str, ...]] = {
+    "dialogue": ("subtitles", "whisper"),
+    "verify": ("subtitles", "whisper", "vlm", "dialogue"),
+}
+
+
+def _no_credit(exc: BaseException) -> bool:
+    """Whether an engine failure was Claude reporting the credit is used up."""
+    from .cloud import CloudNoCredit
+
+    seen = 0
+    while exc is not None and seen < 10:
+        if isinstance(exc, CloudNoCredit):
+            return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
+
+
+def _on_share(path: Path) -> bool:
+    """A UNC path (\\\\server\\share\\...): the network share renders fall back
+    to staging for."""
+    return str(path).startswith("\\\\")
+
+
 def _name(job: Job) -> str:
     """Just the file name, for readable log lines (paths are long)."""
     return Path(job.mediaPath).name
@@ -104,6 +132,9 @@ class JobQueue:
         # selection.
         self._cond = threading.Condition()
         self._paused = False
+        #: Set when Claude reports the credit is used up: Claude jobs stay
+        #: queued (not failed) until the admin resumes the queue.
+        self._cloud_hold: Optional[str] = None
         # One id per active lane (at most one "vlm" + one "general" + one
         # "render" job at a time). Every job in this set is already committed
         # to a lane and must not be claimed again by another lane's loop.
@@ -254,10 +285,19 @@ class JobQueue:
         """
         if self._paused:
             return None
+        if lane == "cloud" and self._cloud_hold:
+            return None
         allowed = self._analysis_allowed()
         best: Optional[Job] = None
         best_key: Optional[tuple] = None
-        for job in self.store.list_jobs():
+        all_jobs = self.store.list_jobs()
+        # What is still to come for each film, so a pass waits for the passes
+        # whose results it reads, whichever lane those run in.
+        pending_for: dict[str, set[str]] = {}
+        for j in all_jobs:
+            if j.status in (JobStatus.queued, JobStatus.running) and j.id not in self._cancelled:
+                pending_for.setdefault(j.mediaPath, set()).add(j.engine)
+        for job in all_jobs:
             if job.id in self._running_ids:
                 continue  # already claimed by the other lane
             if job.status == JobStatus.rendering:
@@ -273,6 +313,11 @@ class JobQueue:
                 continue
             if job.id in self._cancelled:
                 continue  # cancelled mid-flight, status not yet reflected
+            if job.status == JobStatus.queued:
+                waits_on = _DEPENDS_ON.get(job.engine, ())
+                others = pending_for.get(job.mediaPath, set())
+                if any(dep in others for dep in waits_on if dep != job.engine):
+                    continue  # e.g. a double-check waiting for its film's scan
             if (
                 job.status == JobStatus.queued
                 and job.engine == "whisper"
@@ -396,7 +441,8 @@ class JobQueue:
 
             options["backend"] = get_settings().visionBackend or "local"
         duplicate = (
-            None if req.force or not getattr(ENGINES[req.engine], "reuse_results", True)
+            None if req.force or options.get("reapply")
+            or not getattr(ENGINES[req.engine], "reuse_results", True)
             else self.store.find_completed_by_fingerprint(fingerprint, req.engine)
         )
         if duplicate and duplicate.options.get("backend", "local") != options.get(
@@ -412,7 +458,9 @@ class JobQueue:
             )
             return duplicate
 
-        options = dict(req.options)
+        # (``options`` was built above, with the backend fixed in; rebuilding
+        # it from req.options here silently dropped that choice, sending every
+        # library-queued visual pass to the local model.)
         if req.force:
             # Skipping the reuse shortcut above only stops the queue from
             # handing back the same completed job — each engine keeps its own
@@ -592,11 +640,20 @@ class JobQueue:
         return job
 
     def set_paused(self, paused: bool) -> bool:
-        """Hold (or release) the start of the next job. Never preempts a running one."""
+        """Hold (or release) the start of the next job. Never preempts a running one.
+
+        Resuming also lifts a hold placed because Claude ran out of credit:
+        "Resume" after topping up is the one action that restarts it all.
+        """
         with self._cond:
             self._paused = bool(paused)
+            if not paused:
+                self._cloud_hold = None
             self._cond.notify_all()
         return self._paused
+
+    def cloud_hold(self) -> Optional[str]:
+        return self._cloud_hold
 
     def is_paused(self) -> bool:
         return self._paused
@@ -604,15 +661,20 @@ class JobQueue:
     # -- cancellation ---------------------------------------------------------
 
     def cancel(self, job_id: str) -> bool:
-        """Cancel a queued or running job. Returns True if it was still active.
+        """Cancel a queued, running or rendering job. True if it was still active.
 
         A queued job is marked cancelled and skipped when the worker reaches it;
         a running job is flagged so its next progress tick raises and unwinds.
+        A render unwinds the same way: its progress ticks come from ffmpeg (and
+        the copy, when it falls back to staging), and both processes are killed
+        on the way out, leaving no partial file behind.
         The record is left as ``cancelled`` rather than deleted, so a running
         pass cannot resurrect it by saving progress after the row is gone.
         """
         job = self.store.get_job(job_id)
-        if not job or job.status not in (JobStatus.queued, JobStatus.running):
+        if not job or job.status not in (
+            JobStatus.queued, JobStatus.running, JobStatus.rendering
+        ):
             return False
         with self._cancel_lock:
             self._cancelled.add(job_id)
@@ -687,6 +749,18 @@ class JobQueue:
             self.store.save_job(job)
             log.info("job %s cancelled (%s on %s)", job_id, job.engine, _name(job))
         except Exception as exc:  # noqa: BLE001 — job errors must not kill the worker
+            if _no_credit(exc):
+                # Out of Claude credit: hold, don't fail. The job keeps its
+                # place (a frame scan also keeps its saved progress), and every
+                # other Claude job waits behind it until Resume.
+                job = self.store.get_job(job_id) or job
+                job.status = JobStatus.queued
+                job.stage = "paused — Claude credit ran out; add credit, then Resume"
+                self.store.save_job(job)
+                with self._cond:
+                    self._cloud_hold = "credit"
+                log.warning("job %s held: Claude credit ran out; Claude jobs paused until Resume", job_id)
+                return
             job = self.store.get_job(job_id) or job
             job.status = JobStatus.failed
             job.error = f"{exc}\n{traceback.format_exc(limit=3)}"
@@ -883,21 +957,35 @@ class JobQueue:
         needs_duration = any(s.recommendedAction == "skip" for s in approved)
 
         assert timeline is not None  # approved is non-empty, so it loaded
-        # A render is a full-length sequential read, same shape as whisper's
-        # transcription pass — and the same flaky share drops it partway
-        # through (at a different point each run), so ffmpeg must decode from
-        # a local copy rather than the network share. The sidecar/origin
-        # record stay keyed to the original media path; only the read is
-        # local.
-        with local_media(media, self._progress_cb(job)) as decode_path:
-            duration = media_duration(decode_path) if needs_duration else None
-            rendered = render_clean(
-                decode_path,
-                Timeline(mediaFingerprint=timeline.mediaFingerprint, segments=approved),
-                output,
-                self._progress_cb(job),
-                duration_s=duration,
-            )
+        cb = self._progress_cb(job)
+        reviewed = Timeline(mediaFingerprint=timeline.mediaFingerprint, segments=approved)
+
+        def run(src: Path, stage: bool) -> Path:
+            duration = media_duration(src) if needs_duration else None
+            return render_clean(src, reviewed, output, cb, duration_s=duration, stage_output=stage)
+
+        # Read the film and write the copy straight over the network. Staging
+        # both through local disk (a full robocopy down, then up) made a
+        # render spend most of its time copying — ~70 min just to stage a
+        # 3.8 GB film on the share. The share used to drop long reads, so
+        # that stays as a fallback: one retry the old way, only when the
+        # direct attempt actually fails. A cancel/pause is never retried, and
+        # a failed direct attempt leaves no file behind (it writes a
+        # .cm-partial and swaps it in only when complete).
+        try:
+            rendered = run(media, stage=False)
+        except (JobCancelled, JobPaused):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if not (_on_share(media) or _on_share(output)):
+                raise
+            reason = str(exc).strip().splitlines()[0][:120] if str(exc).strip() else type(exc).__name__
+            log.warning("job %s: direct render failed (%s); retrying via local copies", job.id, reason)
+            cb(0.0, f"reading from the NAS failed ({reason}); retrying from a local copy")
+            # The sidecar/origin record stay keyed to the original media path;
+            # only the read is local.
+            with local_media(media, cb) as decode_path:
+                rendered = run(decode_path, stage=True)
 
         # Leave a trail from the copy back to the film and the cuts applied, so
         # a moment flagged while watching the copy can be placed in the film.

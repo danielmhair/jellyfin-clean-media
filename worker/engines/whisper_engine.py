@@ -18,7 +18,7 @@ from ..shots import TransientMediaRead, media_duration
 from ..staging import local_media
 from .base import EngineAdapter, ProgressCb
 from .mute_render import render_muted
-from .profanity import Hit, is_profane, merge_hits, resolve_flags
+from .profanity import Hit, is_profane, merge_hits, resolve_flags, word_category
 
 PAD_MS = 150
 DEFAULT_MODEL = "medium.en"
@@ -317,7 +317,7 @@ class WhisperEngine(EngineAdapter):
                     id=i + 1,
                     startMs=h.startMs,
                     endMs=h.endMs,
-                    category="profanity",
+                    category=word_category(h.word),
                     confidence=round(h.confidence, 3),
                     engine=self.name,
                     recommendedAction="mute",

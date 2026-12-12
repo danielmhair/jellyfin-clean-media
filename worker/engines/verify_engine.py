@@ -30,25 +30,18 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .. import cloud
+from .. import filters as F
 from ..models import Segment, Timeline
 from .base import EngineAdapter, ProgressCb
 
 VISUAL_ENGINES = {"vlm", "pureframe"}
 WORD_ENGINES = {"subtitles", "whisper", "dialogue"}
-VISUAL_CATEGORIES = {
-    "nudity", "sexual_activity", "intense_kissing", "suggestive",
-    "violence", "gore", "needs_review",
-}
-#: What each category means, for the checker. Mirrors worker/policy.py.
-CATEGORY_MEANING = {
-    "nudity": "a real person's bare breasts, buttocks or genitals are visible",
-    "sexual_activity": "people having or simulating sex, or in evident sexual contact in bed",
-    "intense_kissing": "sustained open-mouthed or sexual kissing",
-    "suggestive": "underwear/lingerie only, or a body filmed as an object of desire",
-    "needs_review": "anything a parent would want to skip: nudity, sex, sexual framing",
-    "violence": "violence on screen",
-    "gore": "gore or graphic injury",
-}
+#: Every visual category on the filter list (worker/filters.py), plus the
+#: "model declined" marker.
+VISUAL_CATEGORIES = set(F.VISUAL_IDS) | {"needs_review", "violence", "gore"}
+#: What each category means, for the checker — the filter descriptions.
+CATEGORY_MEANING = {f.id: f.description.rstrip(".").lower() for f in F.FILTERS}
+CATEGORY_MEANING["needs_review"] = "anything on the family's filter list (nudity, sex, violence, gore, drugs…)"
 SCENE_FRAMES = 3
 WORD_BATCH = cloud.WORD_BATCH
 CONTEXT_MS = 6000
@@ -59,7 +52,7 @@ SCENE_SCHEMA = {
         "verdict": {"type": "string", "enum": ["confirmed", "rejected", "unsure"]},
         "category": {
             "type": "string",
-            "enum": sorted(VISUAL_CATEGORIES - {"needs_review"}) + ["none"],
+            "enum": sorted(set(F.VISUAL_IDS)) + ["none"],
         },
         "note": {"type": "string"},
     },

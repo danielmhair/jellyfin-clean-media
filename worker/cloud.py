@@ -54,6 +54,11 @@ class CloudFatal(RuntimeError):
     """A request that cannot succeed on retry (key, billing, bad request)."""
 
 
+class CloudNoCredit(CloudFatal):
+    """The account's credit is used up. The queue holds Claude work (instead
+    of failing it) until the admin tops up and resumes."""
+
+
 class CloudTransient(OSError):
     """A request that failed after retries but may work later."""
 
@@ -218,7 +223,7 @@ def ask_json(
     except anthropic.BadRequestError as exc:
         msg = exc.message or str(exc)
         if "credit" in msg.lower() or "billing" in msg.lower():
-            raise CloudFatal(f"Claude account has no credit left: {msg}") from exc
+            raise CloudNoCredit(f"Claude account has no credit left: {msg}") from exc
         raise CloudFatal(f"Claude refused the request format: {msg}") from exc
     except anthropic.NotFoundError as exc:
         raise CloudFatal(f"model {model} is not available to this key: {exc.message}") from exc
@@ -226,7 +231,7 @@ def ask_json(
         raise CloudTransient(f"could not reach Claude: {exc}") from exc
     except anthropic.APIStatusError as exc:
         if exc.status_code in (402,):
-            raise CloudFatal(f"Claude account has no credit left: {exc.message}") from exc
+            raise CloudNoCredit(f"Claude account has no credit left: {exc.message}") from exc
         # 429/5xx that survived the SDK's retries.
         raise CloudTransient(f"Claude API error {exc.status_code}: {exc.message}") from exc
     except anthropic.CredentialsError as exc:  # no key anywhere

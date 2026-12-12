@@ -32,6 +32,7 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from .. import cloud
+from .. import filters as F
 from ..models import Segment, Timeline
 from ..policy import DEFAULT_FIELD_GUIDANCE, OBSERVATIONS, Policy, classify, observe_json_footer
 from ..settings import get_settings
@@ -209,6 +210,47 @@ def _observe_prompt() -> str:
         + "\n\n"
         + observe_json_footer()
     )
+
+def _observe_prompt_full() -> str:
+    """The Claude frame prompt: every observation on the full filter list.
+
+    Same shape as :func:`_observe_prompt` (fixed calibration, per-field
+    definitions an admin may override, fixed JSON footer) but over
+    ``filters.VISUAL_OBSERVATIONS`` — the questions behind every visual
+    category, asked in one request per frame. A small local model loses
+    accuracy with this many questions per image; Claude doesn't.
+    """
+    overrides = get_settings().vlmGuidance
+    lines = [
+        f'- "{key}": {(overrides.get(key) or "").strip() or text}'
+        for key, text in F.VISUAL_OBSERVATIONS.items()
+    ]
+    footer = {k: False for k in F.VISUAL_OBSERVATIONS}
+    footer["description"] = "<what you see, under 12 words>"
+    return (
+        _OBSERVE_INTRO
+        + "\n\n" + F.OBSERVE_NOTES
+        + "\n\nAnswer EVERY field; true only if the stated evidence is actually visible:\n\n"
+        + "\n".join(lines)
+        + "\n\nRespond with JSON only:\n" + json.dumps(footer)
+    )
+
+
+def enabled_visual(stored, options: Optional[dict] = None) -> frozenset[str]:
+    """Visual categories that are on: the Filters settings, with the three
+    older toggles (shirtless / underwear / any kissing) honoured where the
+    newer per-filter setting hasn't been saved yet."""
+    options = options or {}
+    overrides = dict(getattr(stored, "filters", {}) or {})
+    legacy = {
+        "shirtless": options.get("flagMaleShirtless", stored.flagMaleShirtless),
+        "immodesty": options.get("flagUnderwear", stored.flagUnderwear),
+        "kissing": options.get("flagAnyKissing", stored.flagAnyKissing),
+    }
+    for key, value in legacy.items():
+        overrides.setdefault(key, bool(value))
+    return F.enabled_filters(overrides) | {"needs_review"}
+
 
 PROMPT = """You are reviewing a single frame from a film to help a parent decide what to skip.
 
@@ -453,13 +495,16 @@ class VLMEngine(EngineAdapter):
 
     @staticmethod
     def _claude_schema() -> dict:
-        props: dict[str, Any] = {k: {"type": "boolean"} for k in OBSERVATIONS}
+        # Every observation is required: the model can't skip a category, so
+        # every frame really is checked for everything on the list.
+        keys = list(F.VISUAL_OBSERVATIONS)
+        props: dict[str, Any] = {k: {"type": "boolean"} for k in keys}
         props["description"] = {"type": "string"}
         props["guide_match"] = {"type": "string"}
         return {
             "type": "object",
             "properties": props,
-            "required": [*OBSERVATIONS, "description", "guide_match"],
+            "required": [*keys, "description", "guide_match"],
             "additionalProperties": False,
         }
 
@@ -528,11 +573,13 @@ class VLMEngine(EngineAdapter):
         stored = get_settings()
         backend = str(options.get("backend") or stored.visionBackend or "local").lower()
         use_claude = backend == "claude"
+        reapply = bool(options.get("reapply"))
         if use_claude:
-            try:
-                cloud.require_key()
-            except cloud.CloudFatal as exc:
-                raise RuntimeError(str(exc)) from exc
+            if not reapply:  # a re-apply sends nothing, so needs no key
+                try:
+                    cloud.require_key()
+                except cloud.CloudFatal as exc:
+                    raise RuntimeError(str(exc)) from exc
             hosts = [CLAUDE_HOST]
             per_host = max(1, min(32, int(options.get("concurrency", stored.claudeConcurrency))))
             model = options.get("model") or stored.claudeVisionModel
@@ -544,7 +591,6 @@ class VLMEngine(EngineAdapter):
             per_host = max(1, int(options.get("concurrencyPerHost", 1)))
             model = options.get("model", DEFAULT_MODEL)
         max_gap = float(options.get("maxGapS", 2.5))
-        action = options.get("action", "skip")
         num_ctx = int(options.get("numCtx", 2048))
         # Force full-GPU offload. Ollama's auto-split badly under-fills a 4 GB
         # card — it left ~48% of qwen3-vl:4b on the CPU (13 tok/s) when the whole
@@ -576,12 +622,9 @@ class VLMEngine(EngineAdapter):
             save_shots(shots, cache)
             progress(0.05, f"detected {len(shots)} shots")
 
-        policy = Policy(
-            flag_male_shirtless=bool(options.get("flagMaleShirtless", stored.flagMaleShirtless)),
-            flag_underwear=bool(options.get("flagUnderwear", stored.flagUnderwear)),
-            flag_any_kissing=bool(options.get("flagAnyKissing", stored.flagAnyKissing)),
-        )
-        prompt = _observe_prompt()
+        enabled = enabled_visual(stored, options)
+        prompt = _observe_prompt_full() if use_claude else _observe_prompt()
+        obs_keys = list(F.VISUAL_OBSERVATIONS) if use_claude else list(OBSERVATIONS)
         guide_text = ""
         claude_system = ""
         meter = None
@@ -605,7 +648,12 @@ class VLMEngine(EngineAdapter):
         # A full-film pass is hours long; checkpoint so an interruption
         # costs minutes rather than the whole run.
         checkpoint = media_path.with_name(media_path.stem + ".vlm-progress.json")
-        hits: dict[int, dict] = {}
+        # Every frame with anything at all observed, keyed "shot:time" — not
+        # just the frames that became findings. Categories are worked out
+        # from these at the end, with the filters as they are *then*, so
+        # ticking a filter on later re-derives findings with no new scan.
+        observed: dict[str, dict] = {}
+        flagged_shots: set[int] = set()
         done: set[str] = set()
         spent_before = 0.0
         saved = None
@@ -619,7 +667,16 @@ class VLMEngine(EngineAdapter):
             # Resuming across a model change would silently blend a weak
             # model's judgements into a strong model's run.
             if saved.get("model") == model and saved.get("prompt") == _prompt_digest(prompt):
-                hits = {int(k): v for k, v in saved.get("hits", {}).items()}
+                observed = dict(saved.get("observed") or {})
+                for idx, hit in (saved.get("hits") or {}).items():
+                    # Checkpoints from before every frame was kept: carry over
+                    # the flagged frames they did keep.
+                    trues = [k for k, v in (hit.get("observations") or {}).items() if v]
+                    key = f"{int(idx)}:{float(hit.get('at', 0)):.2f}"
+                    if hit.get("category") == "needs_review":
+                        observed.setdefault(key, {"r": True, "d": hit.get("description", "")})
+                    elif trues:
+                        observed.setdefault(key, {"o": trues, "d": hit.get("description", "")})
                 done = set(saved.get("done", []))
                 spent_before = float(saved.get("costUsd", 0.0))
                 progress(0.05, f"resuming: {len(done)} samples already done")
@@ -638,7 +695,7 @@ class VLMEngine(EngineAdapter):
                 {
                     "model": model,
                     "prompt": _prompt_digest(prompt),
-                    "hits": hits,
+                    "observed": observed,
                     "done": sorted(done),
                     "costUsd": meter.usd if meter else 0.0,
                 }
@@ -658,41 +715,26 @@ class VLMEngine(EngineAdapter):
 
         def fold(shot: Shot, when: float, verdict: dict) -> None:
             """Record one answered sample. Runs only on the calling thread."""
-            done.add(f"{shot.index}:{when:.2f}")
-            # Store the observations, not a verdict. Policy is applied below
-            # and can be changed later without re-analyzing the film.
-            observations = {k: bool(verdict.get(k)) for k in OBSERVATIONS}
+            key = f"{shot.index}:{when:.2f}"
+            done.add(key)
             if verdict.get("_refused"):
-                category = "needs_review"
-                verdict = {"description": "the model declined to judge this frame — look at it"}
-            else:
-                category = classify(observations, policy)
-            if category is None:
+                # A decline is not "nothing here": a person should look.
+                observed[key] = {"r": True, "d": "the model declined to judge this frame — look at it"}
+                flagged_shots.add(shot.index)
+                save_checkpoint()
                 return
-            note = str(verdict.get("guide_match") or "").strip()
+            # Store what was seen, not a verdict: categories are derived at the
+            # end (and on re-apply) from the filters in force then.
+            trues = [k for k in obs_keys if verdict.get(k)]
+            if not trues:
+                return
             description = str(verdict.get("description", ""))
+            note = str(verdict.get("guide_match") or "").strip()
             if note:
                 description = f"{description} (guide: {note})"
-            prev = hits.get(shot.index)
-            # Describe a shot by its worst moment; on equal severity, keep the
-            # EARLIEST frame. Ordering by timestamp, not arrival, makes the
-            # label deterministic no matter which host answered first — two
-            # frames of one shot can complete out of order across the pool.
-            better = prev is None or (
-                _severity(category),
-                -when,
-            ) > (
-                _severity(prev["category"]),
-                -prev["at"],
-            )
-            if better:
-                hits[shot.index] = {
-                    "category": category,
-                    "confidence": 0.5 if category in ("suggestive", "needs_review") else 1.0,
-                    "description": description,
-                    "observations": observations,
-                    "at": when,
-                }
+            observed[key] = {"o": trues, "d": description}
+            if F.visual_categories(dict.fromkeys(trues, True)) & enabled:
+                flagged_shots.add(shot.index)
                 save_checkpoint()  # never lose a detection
 
         # Fan the remaining samples out across the host pool. The samples form a
@@ -708,6 +750,17 @@ class VLMEngine(EngineAdapter):
             if f"{shot.index}:{when:.2f}" not in done
         ]
         already = len(plan) - len(pending)
+        if reapply:
+            # Re-derive findings from what was already observed, with the
+            # filters as they are now. Never sends a frame: an unfinished
+            # scan is re-applied as far as it got.
+            if not done:
+                raise RuntimeError(
+                    "no saved frame observations for this film's visual pass "
+                    "(or they came from a different model) — run a scan first"
+                )
+            progress(0.9, f"re-applying filters to {len(done)} observed frame(s) — no new scan")
+            pending = []
         if pending:
             work_q: queuelib.Queue = queuelib.Queue()
             for shot, when in pending:
@@ -807,7 +860,7 @@ class VLMEngine(EngineAdapter):
                 """Live progress: count, flags, and for Claude, spend + ETA."""
                 rate_done = completed - already
                 elapsed = time.monotonic() - started
-                parts = [f"{completed}/{len(plan)} frames", f"{len(hits)} shots flagged"]
+                parts = [f"{completed}/{len(plan)} frames", f"{len(flagged_shots)} shots flagged"]
                 if meter is not None:
                     parts.append(f"${meter.usd:.2f} spent")
                 if rate_done >= 10 and elapsed > 0:
@@ -865,7 +918,7 @@ class VLMEngine(EngineAdapter):
                 save_checkpoint()
 
             if fatal is not None:
-                raise RuntimeError(f"stopped: {fatal} (progress saved)")
+                raise RuntimeError(f"stopped: {fatal} (progress saved)") from fatal
             if over_budget:
                 raise RuntimeError(
                     f"stopped at the ${max_usd:.2f} per-film Claude limit "
@@ -889,47 +942,79 @@ class VLMEngine(EngineAdapter):
                     "retry just those frames"
                 )
 
-        groups = self._group_into_scenes(
-            sorted(hits.items()), by_shot, int(options.get("bridgeShots", 2))
-        )
-        segments = []
-        for i, group in enumerate(groups, 1):
-            indices = [idx for idx, _ in group]
-            best = max((h for _, h in group), key=lambda h: h["confidence"])
-            # Detection rarely covers a scene's first and last shot, so pad
-            # outward: over-cutting by one shot is far cheaper than leaving
-            # the tail of a scene in.
-            pad = int(options.get("padShots", 1))
-            lo = max(min(by_shot), min(indices) - pad)
-            hi = min(max(by_shot), max(indices) + pad)
-            start = by_shot[lo].start_s
-            end = by_shot[hi].end_s
-            label = (
-                f"shot {indices[0]}"
-                if len(indices) == 1
-                else f"shots {min(indices)}-{max(indices)}"
-            )
-            segments.append(
-                Segment(
-                    id=i,
-                    startMs=int(start * 1000),
-                    endMs=int(end * 1000),
-                    category=best["category"],
-                    confidence=round(best["confidence"], 3),
-                    engine=self.name,
-                    recommendedAction=action,
-                    approved=None,
-                    reasoning=f"{label} ({len(indices)} flagged): {best['description']}",
-                    engineRef=",".join(str(i) for i in indices),
-                )
-            )
+        segments = self._segments_from_observed(observed, by_shot, enabled, options)
         if log_progress_error[0]:
             progress(None, f"warning: checkpoint not saved ({log_progress_error[0]})")
         if meter is not None and set_cost:
             set_cost(meter.usd)
         spent = f" · ${meter.usd:.2f}" if meter is not None else ""
-        progress(1.0, f"{len(hits)} shot(s) flagged in {len(segments)} scene(s){spent}")
+        progress(1.0, f"{len(flagged_shots)} shot(s) flagged in {len(segments)} scene(s){spent}")
         return Timeline(mediaFingerprint=fingerprint, segments=segments), cache
+
+    def _segments_from_observed(
+        self,
+        observed: dict[str, dict],
+        by_shot: dict[int, Shot],
+        enabled: frozenset[str],
+        options: dict[str, Any],
+    ) -> list[Segment]:
+        """Findings from the stored observations and the filters that are on.
+
+        One finding per scene *per category*: a fight that is also bloody and
+        has a beer in shot is three findings, each judged on its own, so
+        turning one filter off removes exactly that one.
+        """
+        per_cat: dict[str, dict[int, dict]] = {}
+        for key, entry in observed.items():
+            try:
+                shot_s, when_s = key.split(":")
+                shot_idx, when = int(shot_s), float(when_s)
+            except ValueError:
+                continue
+            if shot_idx not in by_shot:
+                continue
+            if entry.get("r"):
+                cats = {"needs_review"}
+            else:
+                cats = F.visual_categories(dict.fromkeys(entry.get("o") or [], True))
+            for cat in cats & enabled:
+                prev = per_cat.setdefault(cat, {}).get(shot_idx)
+                # A shot is described by its earliest flagged frame for this
+                # category: deterministic whichever host answered first.
+                if prev is None or when < prev["at"]:
+                    per_cat[cat][shot_idx] = {"at": when, "description": entry.get("d", "")}
+
+        pad = int(options.get("padShots", 1))
+        bridge = int(options.get("bridgeShots", 2))
+        lo_shot, hi_shot = min(by_shot), max(by_shot)
+        segments: list[Segment] = []
+        for cat in sorted(per_cat, key=lambda c: (-F.severity(c), c)):
+            for group in self._group_into_scenes(sorted(per_cat[cat].items()), by_shot, bridge):
+                indices = [idx for idx, _ in group]
+                first = group[0][1]
+                # Detection rarely covers a scene's first and last shot, so pad
+                # outward: over-cutting by one shot is far cheaper than leaving
+                # the tail of a scene in.
+                lo = max(lo_shot, min(indices) - pad)
+                hi = min(hi_shot, max(indices) + pad)
+                label = f"shot {indices[0]}" if len(indices) == 1 else f"shots {min(indices)}-{max(indices)}"
+                f = F.BY_ID.get(cat) or F.EXTRA_CATEGORIES.get(cat)
+                segments.append(Segment(
+                    id=0,
+                    startMs=int(by_shot[lo].start_s * 1000),
+                    endMs=int(by_shot[hi].end_s * 1000),
+                    category=cat,
+                    confidence=0.5 if F.is_tentative(cat) else 1.0,
+                    engine=self.name,
+                    recommendedAction=options.get("action") or (f.action if f else "skip"),
+                    approved=None,
+                    reasoning=f"{label} ({len(indices)} flagged): {first['description']}",
+                    engineRef=f"{cat}:" + ",".join(str(i) for i in indices),
+                ))
+        segments.sort(key=lambda seg: (seg.startMs, -F.severity(seg.category)))
+        for i, seg in enumerate(segments, 1):
+            seg.id = i
+        return segments
 
     @staticmethod
     def _group_into_scenes(flagged, by_shot: dict[int, Shot], bridge: int = 2):

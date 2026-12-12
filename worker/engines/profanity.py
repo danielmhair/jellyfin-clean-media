@@ -81,6 +81,16 @@ def is_profane(
     return bool(extra and w in extra)
 
 
+def word_category(word: str) -> str:
+    """The filter a flagged word belongs to (worker/filters.py)."""
+    w = normalize(word)
+    if w in BLASPHEMY_WORDS:
+        return "blasphemy"
+    if w in MILD_WORDS:
+        return "crude_language"
+    return "profanity"
+
+
 def resolve_flags(options: dict) -> tuple[bool, bool, set[str]]:
     """Merge per-job profanity options with the worker's saved defaults.
 
@@ -92,8 +102,13 @@ def resolve_flags(options: dict) -> tuple[bool, bool, set[str]]:
     shouldn't require repeating everything already configured on the plugin.
     """
     stored = get_settings()
-    include_mild = bool(options.get("includeMild", stored.profanityIncludeMild))
-    include_blasphemy = bool(options.get("includeBlasphemy", stored.profanityIncludeBlasphemy))
+    # The Filters list (Advanced tab) wins where it has been saved; the two
+    # older toggles are the fallback for settings saved before it existed.
+    saved = dict(getattr(stored, "filters", {}) or {})
+    mild_default = saved.get("crude_language", stored.profanityIncludeMild)
+    blas_default = saved.get("blasphemy", stored.profanityIncludeBlasphemy)
+    include_mild = bool(options.get("includeMild", mild_default))
+    include_blasphemy = bool(options.get("includeBlasphemy", blas_default))
     extra = {w.lower() for w in options.get("extraWords", [])}
     extra |= {w.strip().lower() for w in stored.profanityExtraWords.split(",") if w.strip()}
     return include_mild, include_blasphemy, extra

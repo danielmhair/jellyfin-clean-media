@@ -321,3 +321,24 @@ def test_no_key_fails_up_front_in_plain_words(tmp_path, monkeypatch):
     save_shots([Shot(0, 0, 24, 0.0, 1.0)], media_cache)
     with pytest.raises(RuntimeError, match="no Claude API key"):
         VLMEngine().analyze(media, "fp", {"shots": str(media_cache), "backend": "claude"}, _Progress())
+
+
+def test_queued_visual_pass_takes_the_default_backend(tmp_path, monkeypatch):
+    """Regression: submit chose the backend, then rebuilt the options from the
+    request and dropped it — every visual pass queued from the library ran
+    locally even with Claude selected."""
+    from worker.models import JobCreate
+    from worker.queue import JobQueue
+    from worker.store import Store
+
+    worker_settings.set_settings(worker_settings.WorkerSettings(visionBackend="claude"))
+    media = tmp_path / "Some Film (2010).mkv"
+    media.write_bytes(b"x")
+    q = JobQueue(Store(db_path=tmp_path / "jobs.db"), allowed_fn=lambda now: False, poll_s=0.01)
+    q.set_paused(True)
+    for force in (False, True):
+        job = q.submit(JobCreate(mediaPath=str(media), engine="vlm", force=force))
+        assert job.options["backend"] == "claude"
+        assert JobQueue._lane_for(job) == "cloud"
+    local = q.submit(JobCreate(mediaPath=str(media), engine="vlm", options={"backend": "local"}))
+    assert local.options["backend"] == "local"

@@ -1,6 +1,15 @@
 # PRD — VidAngel-Style Filter Taxonomy
 
-> **Status: not started.** Created 2026-08-29.
+> **Status: ⏳ in progress (2026-12-12).** Created 2026-08-29.
+> Built: the catalog (`worker/filters.py`) covering every visual and language
+> category below except Credits; per-filter on/off on the Advanced tab; visual
+> detection as observe-then-classify through the **Claude** frame pass (one
+> request per frame answers every observation — the small local model keeps
+> the original eight); every language category in the Claude dialogue sweep;
+> per-category findings; free re-apply from saved observations/reads.
+> Not yet: rating-gated rules (film rating as job context), per-word toggles
+> and custom word categories, the Credits detector, and the accuracy
+> evaluation corpus/harness.
 > ✅ implemented and verified · ⏳ in progress · ⬜ not started.
 >
 > Extends [clean-media-prd.md](clean-media-prd.md) and builds directly on the

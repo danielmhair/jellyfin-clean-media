@@ -57,8 +57,16 @@ class WorkerSettings(BaseModel):
     # never part of this; they are fixed in worker/engines/vlm_engine.py.
     vlmGuidance: dict[str, str] = Field(default_factory=dict)
 
+    # Which categories on the full filter list count (worker/filters.py),
+    # by filter id. Absent ids use the filter's default. Every frame and line
+    # is checked for everything regardless; this only decides what becomes a
+    # finding, so a change applies to analyzed films via "Re-apply filters".
+    filters: dict[str, bool] = Field(default_factory=dict)
+
     # VLM policy toggles (see worker/policy.py's Policy dataclass — these
-    # defaults intentionally match its dataclass defaults exactly).
+    # defaults intentionally match its dataclass defaults exactly). Still
+    # honoured for shirtless / immodesty / kissing until those filters are
+    # saved explicitly in ``filters``.
     flagMaleShirtless: bool = False
     flagUnderwear: bool = True
     flagAnyKissing: bool = False
@@ -113,6 +121,8 @@ class SettingsView(BaseModel):
         default_factory=lambda: dict(DEFAULT_FIELD_GUIDANCE)
     )
     anthropicKeySet: bool = False
+    #: The full filter list, for the Advanced tab's checkboxes.
+    filterCatalog: list[dict] = Field(default_factory=lambda: __import__("worker.filters", fromlist=["catalog"]).catalog())
 
 
 def _load_from_disk() -> WorkerSettings:

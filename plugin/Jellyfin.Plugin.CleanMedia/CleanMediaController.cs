@@ -641,6 +641,21 @@ public class CleanMediaController : ControllerBase
     }
 
     /// <summary>Cancel every queued or running job at once.</summary>
+    /// <summary>Re-apply the current filters to every analyzed film.</summary>
+    /// <remarks>Frames and dialogue were already checked for every category,
+    /// so this only re-derives findings — no new scan, no Claude cost.</remarks>
+    [HttpPost("ReapplyFilters")]
+    public async Task<ActionResult<object>> ReapplyFilters(CancellationToken cancellationToken)
+    {
+        var result = await _worker.ReapplyAllAsync(cancellationToken).ConfigureAwait(false);
+        if (result is null)
+        {
+            return Ok(new { unreachable = true });
+        }
+
+        return Ok(result.Value);
+    }
+
     [HttpPost("Jobs/CancelAll")]
     public async Task<ActionResult<object>> CancelAllJobs(CancellationToken cancellationToken)
     {

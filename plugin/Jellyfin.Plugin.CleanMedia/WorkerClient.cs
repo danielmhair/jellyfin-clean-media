@@ -560,6 +560,31 @@ public class WorkerClient
     }
 
     /// <summary>
+    /// Re-derive every analyzed film's findings with the current filters (no
+    /// new scan, no Claude cost). Returns the worker's summary, or null if
+    /// the worker could not be reached.
+    /// </summary>
+    public async Task<JsonElement?> ReapplyAllAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var client = NewClient(120);
+            using var response = await client
+                .PostAsync($"{Base}/api/reapply-all", null, cancellationToken)
+                .ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            return await response.Content
+                .ReadFromJsonAsync<JsonElement>(cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            _logger.LogWarning(ex, "Clean Media worker unreachable at {Url}", Config.WorkerUrl);
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Cancel every queued or running job. Returns how many were cancelled, or
     /// null if the worker could not be reached.
     /// </summary>

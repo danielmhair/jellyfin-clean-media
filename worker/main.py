@@ -227,6 +227,8 @@ def health() -> dict:
         "engines": {name: eng.health() for name, eng in ENGINES.items()},
         "queueSize": jobs.queue_size(),
         "paused": jobs.is_paused(),
+        # "credit" while Claude jobs are held because the credit ran out.
+        "claudeHold": jobs.cloud_hold(),
         # The configured media roots, so tools (e.g. the clean-copy migration)
         # can discover where films live without re-deriving service config.
         "mediaRoots": [str(r) for r in media_roots()],
@@ -878,6 +880,56 @@ def put_guide(path: str, body: GuideBody) -> dict:
     return {"text": text}
 
 
+#: Engines whose findings can be re-derived from what they already saved
+#: (frame observations, the dialogue read) when the filters change.
+_REAPPLY_ENGINES = ("vlm", "dialogue")
+
+
+def _reapply_film(media: Path) -> list[dict]:
+    """Queue a no-cost re-apply of each re-appliable pass this film has
+    completed, with the same options it ran with. Sends nothing to Claude."""
+    queued = []
+    latest: dict[str, Job] = {}
+    for j in jobs.store.list_jobs():  # newest first
+        if j.mediaPath == str(media) and j.engine in _REAPPLY_ENGINES and j.status == JobStatus.completed:
+            latest.setdefault(j.engine, j)
+    for engine, prior in latest.items():
+        options = {
+            k: v for k, v in prior.options.items()
+            if k not in ("restart", "forceTranscribe", "reapply")
+        }
+        options["reapply"] = True
+        try:
+            job = jobs.submit(JobCreate(mediaPath=str(media), engine=engine, options=options))
+            queued.append({"engine": engine, "jobId": job.id})
+        except (FileNotFoundError, ValueError) as exc:
+            queued.append({"engine": engine, "error": str(exc)})
+    return queued
+
+
+@app.post("/api/reapply")
+def reapply_film(path: str) -> dict:
+    """Re-derive one film's findings with the current filters (no new scan)."""
+    media = _film_or_404(path)
+    return {"queued": _reapply_film(media)}
+
+
+@app.post("/api/reapply-all")
+def reapply_all() -> dict:
+    """Re-derive every analyzed film's findings with the current filters.
+
+    What the Advanced tab calls after a filter is ticked or unticked: frames
+    and dialogue were already checked for everything, so this costs nothing
+    and finishes in seconds per film.
+    """
+    items = library_view(limit=100000)["items"]
+    total = 0
+    for it in items:
+        total += sum(1 for q in _reapply_film(Path(it["path"])) if q.get("jobId"))
+    log.info("re-apply filters: %d job(s) queued across %d film(s)", total, len(items))
+    return {"films": len(items), "jobs": total}
+
+
 #: Sampled frames per minute of film, measured over 40 real shot lists
 #: (35.9/min) — used before a film's shots have been detected.
 _FRAMES_PER_MIN = 36
@@ -958,6 +1010,7 @@ def cloud_status(path: str) -> dict:
     cloud_jobs = [
         {
             "id": j.id, "engine": j.engine, "status": j.status, "progress": j.progress,
+            "options": {"reapply": bool(j.options.get("reapply")), "backend": j.options.get("backend")},
             "stage": j.stage, "error": (j.error or "").split("\n")[0] or None,
             "costUsd": j.costUsd, "createdAt": j.createdAt,
         }

@@ -21,11 +21,13 @@ administrator approves it.
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 from .. import cloud
+from .. import filters as F
 from ..models import Segment, Timeline
 from .base import EngineAdapter, ProgressCb
 from .profanity import MILD_WORDS, normalize, resolve_flags
@@ -51,7 +53,7 @@ SCHEMA = {
                     "speech_word": {"type": "string"},
                     "kind": {
                         "type": "string",
-                        "enum": ["profanity", "blasphemy", "slur", "crude", "sexual"],
+                        "enum": sorted(F.DIALOGUE_KINDS),
                     },
                     "note": {"type": "string"},
                 },
@@ -65,47 +67,46 @@ SCHEMA = {
 }
 
 
-def _system(include_mild: bool, include_blasphemy: bool, extra: set[str]) -> str:
+def _system(extra: set[str]) -> str:
+    """Ask for EVERY language category, always. Which ones become findings is
+    decided afterwards by the filters, so changing a tick later re-applies
+    from the saved results instead of reading the dialogue again."""
     wanted = [
         "- profanity: swearing and cursing in any spelling or variant "
         "(f-word and its forms, s-word, a-word, b-word, d-word, hell, damn, "
         "bastard, crap-level words, minced forms like \"effin'\" or \"a-hole\")",
+        "- blasphemy: God, Jesus, Christ, Lord etc. used as an exclamation or "
+        "curse (\"oh my God\", \"Jesus!\", \"for Christ's sake\"); NOT in "
+        "prayer, worship or sincere talk about faith",
+        "- crude: childish insults and toilet words (" + ", ".join(sorted(MILD_WORDS))
+        + "), and crude anatomical words used vulgarly",
         "- slur: racial, ethnic, homophobic or other bigoted slurs",
-        "- sexual: crude sexual words and explicit sexual references",
-        "- crude: crude anatomical words used vulgarly",
+        "- sexual: crude sexual words, explicit sexual references, sexual jokes "
+        "and innuendo, talk about affairs or STDs",
+        "- implied_sex: dialogue making clear that sex happens or happened "
+        "(off screen)",
+        "- violence_talk: graphic descriptions of violence or torture, serious "
+        "threats to kill or hurt, talk of suicide or self-harm",
+        "- drug_talk: talk about using, buying or making illegal drugs, or "
+        "underage drinking",
     ]
-    if include_blasphemy:
-        wanted.append(
-            "- blasphemy: God, Jesus, Christ, Lord etc. used as an exclamation "
-            "or curse (\"oh my God\", \"Jesus!\", \"for Christ's sake\"); NOT in "
-            "prayer, worship or sincere talk about faith"
-        )
-    else:
-        wanted.append(
-            "- Do NOT report God/Jesus/Christ exclamations: this family "
-            "allows them."
-        )
-    if include_mild:
-        wanted.append(
-            "- crude: also childish insults and toilet words ("
-            + ", ".join(sorted(MILD_WORDS)) + ")"
-        )
     if extra:
-        wanted.append("- also these words the family added: " + ", ".join(sorted(extra)))
+        wanted.append("- profanity: also these words the family added: " + ", ".join(sorted(extra)))
     return (
         "You read a film's dialogue for a family's home content filter, so "
-        "a parent can mute words they don't want their children to hear. "
+        "a parent can mute or skip what they don't want their children to hear. "
         "You get two transcripts of the same film, each line with an id: "
         "SUBTITLES (written by people: accurate words, rough timing) and "
         "SPEECH (automatic: good timing, but it mishears and softens words, "
         "e.g. writes \"gosh\" or \"fudge\" for what was really said).\n\n"
         "Report every instance of:\n" + "\n".join(wanted) + "\n\n"
         "Rules:\n"
-        "- One entry per instance, in the line it occurs. If a word appears in "
+        "- One entry per instance, in the line it occurs. If something appears in "
         "both transcripts, report it once, preferring the SPEECH line (better "
         "timing); report from SUBTITLES when the speech line misheard it.\n"
-        "- \"word\" is the word as actually said (use the subtitles to correct "
-        "a misheard speech line), exactly as it should be muted.\n"
+        "- \"word\" is the exact word or short phrase to mute, as actually said "
+        "(use the subtitles to correct a misheard speech line). For a whole-line "
+        "category (implied_sex, violence_talk, drug_talk) give its key word.\n"
         "- Not profanity: \"hell\" about the afterlife, \"damn\" as in a dam, "
         "\"ass\" meaning a donkey, \"bitch\" for a female dog, words in a "
         "title or sign read aloud literally.\n"
@@ -115,6 +116,15 @@ def _system(include_mild: bool, include_blasphemy: bool, extra: set[str]) -> str
         "- \"note\" under 12 words: why it counts.\n"
         "- If nothing qualifies, return an empty list."
     )
+
+
+def enabled_dialogue(stored) -> frozenset[str]:
+    """Language categories that are on: the Filters settings, with the older
+    blasphemy / mild-words toggles honoured until those are saved there."""
+    overrides = dict(getattr(stored, "filters", {}) or {})
+    overrides.setdefault("blasphemy", bool(stored.profanityIncludeBlasphemy))
+    overrides.setdefault("crude_language", bool(stored.profanityIncludeMild))
+    return F.enabled_filters(overrides)
 
 
 class DialogueEngine(EngineAdapter):
@@ -241,10 +251,14 @@ class DialogueEngine(EngineAdapter):
         from ..review import load_timeline
         from ..settings import get_settings
 
-        cloud.require_key()
         stored = get_settings()
         model = options.get("model") or stored.claudeVerifyModel or cloud.OPUS
-        include_mild, include_blasphemy, extra = resolve_flags(options)
+        _mild, _blasphemy, extra = resolve_flags(options)
+        enabled = enabled_dialogue(stored)
+        cache_path = media_path.with_name(media_path.stem + ".dialogue-sweep.json")
+        reapply = bool(options.get("reapply"))
+        if not reapply:
+            cloud.require_key()
         subs = self._load_subtitles(media_path)
         speech, words = self._load_speech(media_path)
         if not subs and not speech:
@@ -261,7 +275,7 @@ class DialogueEngine(EngineAdapter):
         )
         by_id = {l["id"]: l for l in lines}
         chunks = [lines[i:i + CHUNK_LINES] for i in range(0, len(lines), CHUNK_LINES)]
-        system = _system(include_mild, include_blasphemy, extra)
+        system = _system(extra)
         meter = cloud.CostMeter()
         set_cost = getattr(progress, "set_cost", None)
         max_usd = float(options.get("maxUsd", stored.claudeMaxUsdPerFilm) or 0)
@@ -271,43 +285,63 @@ class DialogueEngine(EngineAdapter):
             f"with {model} in {len(chunks)} part(s)",
         )
 
-        import concurrent.futures as cf
-
-        def read(chunk: list[dict]) -> list[dict]:
-            text = "\n".join(
-                f"{l['id']} [{l['src']} {l['start'] / 1000:.1f}s] {l['text']}" for l in chunk
-            )
-            out = cloud.ask_json(
-                model, system, [{"type": "text", "text": text}], SCHEMA,
-                meter=meter, max_tokens=16000, effort="medium",
-            )
-            return (out or {}).get("found", [])
-
         found: list[dict] = []
-        started = time.monotonic()
-        workers = max(1, min(6, int(stored.claudeConcurrency)))
-        pool = cf.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dialogue")
-        try:
-            futures = [pool.submit(read, c) for c in chunks]
-            done = 0
-            for fut in cf.as_completed(futures):
-                try:
-                    found += fut.result()
-                except cloud.CloudFatal as exc:
-                    raise RuntimeError(f"stopped: {exc}") from exc
-                done += 1
-                if set_cost:
-                    set_cost(meter.usd)
-                left = (len(chunks) - done) * (time.monotonic() - started) / done
-                progress(
-                    0.02 + 0.9 * done / len(chunks),
-                    f"{done}/{len(chunks)} parts read · {len(found)} word(s) heard · "
-                    f"${meter.usd:.2f}" + (f" · ~{max(1, int(left))}s left" if done < len(chunks) else ""),
+        if reapply:
+            try:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                found = list(cached.get("found") or [])
+            except (OSError, ValueError):
+                raise RuntimeError(
+                    "no saved dialogue results for this film yet — run "
+                    "\"Find missed words\" first"
                 )
-                if max_usd > 0 and meter.usd >= max_usd:
-                    raise RuntimeError(f"stopped at the ${max_usd:.2f} per-film Claude limit")
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+            progress(0.9, f"re-applying filters to {len(found)} saved item(s) — no new read")
+        else:
+            import concurrent.futures as cf
+
+            def read(chunk: list[dict]) -> list[dict]:
+                text = "\n".join(
+                    f"{l['id']} [{l['src']} {l['start'] / 1000:.1f}s] {l['text']}" for l in chunk
+                )
+                out = cloud.ask_json(
+                    model, system, [{"type": "text", "text": text}], SCHEMA,
+                    meter=meter, max_tokens=16000, effort="medium",
+                )
+                return (out or {}).get("found", [])
+
+            started = time.monotonic()
+            workers = max(1, min(6, int(stored.claudeConcurrency)))
+            pool = cf.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dialogue")
+            try:
+                futures = [pool.submit(read, c) for c in chunks]
+                done = 0
+                for fut in cf.as_completed(futures):
+                    try:
+                        found += fut.result()
+                    except cloud.CloudFatal as exc:
+                        raise RuntimeError(f"stopped: {exc}") from exc
+                    done += 1
+                    if set_cost:
+                        set_cost(meter.usd)
+                    left = (len(chunks) - done) * (time.monotonic() - started) / done
+                    progress(
+                        0.02 + 0.9 * done / len(chunks),
+                        f"{done}/{len(chunks)} parts read · {len(found)} word(s) heard · "
+                        f"${meter.usd:.2f}" + (f" · ~{max(1, int(left))}s left" if done < len(chunks) else ""),
+                    )
+                    if max_usd > 0 and meter.usd >= max_usd:
+                        raise RuntimeError(f"stopped at the ${max_usd:.2f} per-film Claude limit")
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+            # Keep everything the read found (every category), so a filter
+            # ticked on later is a re-apply, not another paid read.
+            try:
+                tmp = cache_path.with_name(cache_path.name + ".tmp")
+                tmp.write_text(json.dumps({"model": model, "found": found}), encoding="utf-8")
+                os.replace(tmp, cache_path)
+            except OSError:
+                pass
 
         # Keep only what isn't already flagged at that moment.
         existing = load_timeline(media_path)
@@ -335,12 +369,15 @@ class DialogueEngine(EngineAdapter):
             if (start, end) in used or already(word, start):
                 continue
             used.add((start, end))
-            kind = f.get("kind", "profanity")
+            kind = str(f.get("kind") or "profanity")
+            category = F.DIALOGUE_KINDS.get(kind, "profanity")
+            if category not in enabled:
+                continue  # this family's filters don't count it
             segments.append(Segment(
                 id=len(segments) + 1,
                 startMs=start,
                 endMs=end,
-                category="profanity",
+                category=category,
                 # Word-level timing is as good as the speech pass's; a line or
                 # estimated span needs a person to place the mute.
                 confidence=1.0 if how == "word" else 0.5,

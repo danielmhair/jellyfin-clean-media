@@ -93,6 +93,7 @@ $state = [PSCustomObject]@{
     HealthTask  = $null
     JobsTask    = $null
     Fails       = 0
+    ClaudeHold  = ''
 }
 
 function Get-FilmName([string]$path) {
@@ -128,6 +129,9 @@ function Update-FromHealth([string]$json) {
     $state.Version = $h.version
     $state.Paused = [bool]$h.paused
     $state.QueueSize = [int]$h.queueSize
+    $hold = "$($h.claudeHold)"
+    if ($hold -and -not $state.ClaudeHold) { Show-Balloon 'Claude paused' 'Claude credit ran out. Add credit, then Resume queue.' 'Warning' }
+    $state.ClaudeHold = $hold
     if ($wasOnline -eq $false) { Show-Balloon 'Clean Media Worker' "Back online (v$($h.version))." }
 }
 
@@ -196,6 +200,7 @@ function Get-StatusText {
         return "$(Get-EngineLabel $j) $pct% - $(Get-FilmName $j.mediaPath)$more"
     }
     if ($state.Paused) { return "Clean Media: queue paused ($($state.QueueSize) waiting)" }
+    if ($state.ClaudeHold) { return "Clean Media: Claude paused (out of credit)" }
     if ($state.QueueSize) { return "Clean Media: $($state.QueueSize) job(s) queued" }
     return "Clean Media: online, idle (v$($state.Version))"
 }
@@ -267,7 +272,7 @@ $tray.ContextMenuStrip = $menu
 $miOpen.add_Click({ Start-Process "$base/api/review" })
 $tray.add_DoubleClick({ Start-Process "$base/api/review" })
 $miRestart.add_Click({ Invoke-Restart })
-$miPause.add_Click({ Set-Paused (-not $state.Paused); Invoke-Poll })
+$miPause.add_Click({ Set-Paused (-not ($state.Paused -or $state.ClaudeHold)); $state.ClaudeHold = ''; Invoke-Poll })
 $miLog.add_Click({ if (Test-Path $logPath) { Start-Process notepad.exe $logPath } else { Show-Balloon 'No activity yet' "Nothing logged at $logPath yet." } })
 $miManage.add_Click({
     Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$manageScript`"", '-TaskName', $TaskName, '-Port', $Port)
@@ -288,7 +293,7 @@ function Update-Tray {
     $miStage.Text = $stage
     $miStage.Visible = [bool]$stage
     $miRestart.Text = if ($state.Online -eq $false) { 'Start worker' } else { 'Restart worker' }
-    $miPause.Text = if ($state.Paused) { 'Resume queue' } else { 'Pause queue (running job finishes)' }
+    $miPause.Text = if ($state.Paused -or $state.ClaudeHold) { 'Resume queue' } else { 'Pause queue (running job finishes)' }
     $miPause.Enabled = [bool]$state.Online
 }
 

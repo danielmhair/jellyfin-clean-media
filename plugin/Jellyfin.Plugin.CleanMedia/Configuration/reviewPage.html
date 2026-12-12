@@ -221,6 +221,20 @@
                         </div>
 
                         <div class="scard" style="margin-top:16px;">
+                            <h3>Filters: what counts</h3>
+                            <p class="cdesc">Every frame and every line of dialogue is checked for everything on this
+                                list; these ticks only decide what becomes a finding. So a change costs nothing: press
+                                <b>Re-apply to all analyzed films</b> after saving and it takes effect in seconds per film,
+                                no new scan. Visual categories beyond nudity, sex and kissing need the Claude frame scan.</p>
+                            <div id="CmFilters"></div>
+                            <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap;">
+                                <button class="cmbtn mini ghost" id="CmFiltersDefaults">Reset to defaults</button>
+                                <button class="cmbtn mini" id="CmReapply">Re-apply to all analyzed films</button>
+                                <span class="help" id="CmReapplyMsg"></span>
+                            </div>
+                        </div>
+
+                        <div class="scard" style="margin-top:16px;">
                             <h3>Claude (optional cloud analysis)</h3>
                             <p class="cdesc">Off by default. When on, sampled frames and flagged lines are sent to
                                 Anthropic's API, so they leave this machine. It's fast (minutes per film, not a day) and paid
@@ -1440,7 +1454,11 @@
                 var picked = cards.filter(function (c) { return c.sel; });
                 if (!picked.length) { return; }
                 go.disabled = true; go.textContent = 'Adding…';
-                var calls = picked.map(function (c) {
+                // One at a time, in the order shown: the queue runs jobs in the
+                // order they arrive, and the double-check must come after the
+                // passes whose findings it checks (sent all at once, it
+                // sometimes landed first).
+                function submitOne(c) {
                     if (c.engine === 'render') {
                         return api('POST', 'Render', {}, { itemId: itemId, path: chosen, mode: renderMode }).then(function (r) {
                             return { tag: c.def.tag, ok: !!(r && r.jobId), err: r && (r.error || (r.unreachable && 'worker unreachable')) };
@@ -1458,8 +1476,11 @@
                             err: row && !row.jobId ? (row.error || 'no job returned') : null,
                         };
                     }).catch(function (e) { return { tag: c.def.tag, ok: false, err: String(e) }; });
-                });
-                Promise.all(calls).then(function (results) {
+                }
+                var results = [];
+                picked.reduce(function (chain, c) {
+                    return chain.then(function () { return submitOne(c).then(function (r) { results.push(r); }); });
+                }, Promise.resolve()).then(function () {
                     var ok = results.filter(function (r) { return r.ok; });
                     var bad = results.filter(function (r) { return !r.ok; });
                     var out = page.querySelector('#CmQueueMsg');
@@ -1576,8 +1597,38 @@
         host.querySelectorAll('textarea').forEach(function (t) { t.addEventListener('input', markDirty); });
     }
 
+    function buildFilters(view) {
+        var host = page.querySelector('#CmFilters');
+        var cat = ((view && view.filterCatalog) || []).filter(function (f) {
+            return f.id !== 'needs_review' && f.id !== 'manual';
+        });
+        state.filterCatalog = cat;
+        var saved = ((view && view.settings) || {}).filters || {};
+        var groups = [];
+        cat.forEach(function (f) { if (groups.indexOf(f.group) === -1) { groups.push(f.group); } });
+        host.innerHTML = groups.map(function (g) {
+            return '<div class="fgroup" style="margin:10px 0 4px;"><div class="lab" style="font-weight:600;margin-bottom:4px;">' + esc(g) + '</div>'
+                + cat.filter(function (f) { return f.group === g; }).map(function (f) {
+                    var on = Object.prototype.hasOwnProperty.call(saved, f.id) ? !!saved[f.id] : !!f.default;
+                    return '<label class="setrow" style="display:flex;gap:10px;align-items:flex-start;padding:4px 0;cursor:pointer;">'
+                        + '<input type="checkbox" data-filter="' + esc(f.id) + '"' + (on ? ' checked' : '') + ' style="margin-top:3px;">'
+                        + '<span><span style="color:' + esc(f.color) + '">' + esc(f.glyph) + '</span> ' + esc(f.label)
+                        + (f.source === 'dialogue' ? ' <span class="help" style="display:inline">· dialogue</span>' : '')
+                        + '<span class="help" style="display:block">' + esc(f.description) + '</span></span></label>';
+                }).join('') + '</div>';
+        }).join('');
+        host.querySelectorAll('input[data-filter]').forEach(function (cb) { cb.addEventListener('change', markDirty); });
+    }
+
+    function readFilters() {
+        var out = {};
+        page.querySelectorAll('#CmFilters input[data-filter]').forEach(function (cb) { out[cb.getAttribute('data-filter')] = cb.checked; });
+        return out;
+    }
+
     function fillWorkerSettings(view) {
         var s = (view && view.settings) || {};
+        buildFilters(view);
         state.guidanceDefault = (view && view.vlmGuidanceDefault) || {};
         var overrides = s.vlmGuidance || {};
         GUIDANCE_FIELDS.forEach(function (f) {
@@ -1627,6 +1678,7 @@
             profanityIncludeBlasphemy: page.querySelector('#CmProfanityBlasphemy').classList.contains('on'),
             profanityExtraWords: page.querySelector('#CmProfanityExtra').value.trim(),
             supervisorEnabled: page.querySelector('#CmSupervisorEnabled').classList.contains('on'),
+            filters: readFilters(),
             visionBackend: page.querySelector('#CmVisionBackend').value,
             claudeVisionModel: page.querySelector('#CmClaudeVisionModel').value,
             claudeVerifyModel: page.querySelector('#CmClaudeVerifyModel').value,
@@ -2121,6 +2173,27 @@
     ['#CmVisionBackend', '#CmClaudeVisionModel', '#CmClaudeVerifyModel'].forEach(function (sel) {
         page.querySelector(sel).addEventListener('change', markDirty);
     });
+    page.querySelector('#CmFiltersDefaults').onclick = function () {
+        (state.filterCatalog || []).forEach(function (f) {
+            var cb = page.querySelector('#CmFilters input[data-filter="' + f.id + '"]');
+            if (cb) { cb.checked = !!f.default; }
+        });
+        markDirty();
+    };
+    page.querySelector('#CmReapply').onclick = function () {
+        var b = this, msg = page.querySelector('#CmReapplyMsg');
+        msg.textContent = 'Saving and queueing…';
+        // Save first, so the re-apply uses the ticks on screen.
+        api('POST', 'Settings', {}, readWorkerSettings()).then(function () {
+            clearDirty();
+            return busyWhile(b, api('POST', 'ReapplyFilters', {}));
+        }).then(function (r) {
+            if (r && r.unreachable) { msg.textContent = 'Worker unreachable.'; return; }
+            msg.textContent = 'Queued ' + ((r && r.jobs) || 0) + ' re-apply job(s) across ' + ((r && r.films) || 0)
+                + ' film(s): no new scans, nothing sent to Claude. Watch the Queue tab.';
+            loadJobs();
+        }).catch(function (e) { msg.textContent = 'Could not re-apply: ' + e; });
+    };
     page.querySelector('#CmClaudeKeyClear').onclick = function () {
         state.clearClaudeKey = true;
         page.querySelector('#CmClaudeKey').value = '';
