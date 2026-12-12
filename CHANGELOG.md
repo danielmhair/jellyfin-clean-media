@@ -11,6 +11,11 @@ New entries are added automatically by the release workflow from the notes in
 [Releases page](../../releases) and in `manifest.json`.
 
 <!-- releases -->
+## 0.2.33.0 — 2026-12-12
+
+- Fixed the tray icon crashing with an error dialog while a job was running.
+- A Claude pass started without an API key now stops at once with a plain "no Claude API key" message saying where to add one, instead of an obscure authentication error.
+
 ## 0.2.32.0 — 2026-12-12
 
 - New, optional: **Claude analysis**. Add an Anthropic API key on the Advanced tab, and each film's review page gets a Claude bar. "Scan frames" runs the visual pass on Claude Haiku 5.5 in minutes instead of a day, for about $0.40 a typical film. "Double-check" sends only the flagged scenes and words to a bigger model (Opus 5.5 by default), which marks each one confirmed, rejected or unsure with a short reason. It catches misheard words and non-profane uses like "hell" about the afterlife. It never approves anything itself: you still decide, now with "Cut all confirmed" and "Leave all rejected" shortcuts. Every button shows its estimated price before you press it, the bar shows live progress and what each film has cost, and a pass stops at a per-film spending cap ($3 by default). Nothing leaves your machine unless you press one of these buttons or choose Claude as the default visual backend.
