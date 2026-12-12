@@ -22,6 +22,7 @@ Two details make the difference between garbage and near-perfect output:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -191,6 +192,11 @@ def _prepare(png_path: Path):
     )
 
 
+#: Tesseract processes run at once. Each is single-threaded (OMP_THREAD_LIMIT=1),
+#: so this is how many CPU cores the OCR uses.
+OCR_WORKERS = 8
+
+
 def ocr_subtitle_stream(
     media_path: Path,
     stream_index: int,
@@ -215,50 +221,120 @@ def ocr_subtitle_stream(
         # a 32-bit field; in the default microsecond timebase that overflows
         # at 2^31 us — 35.8 minutes — silently zeroing every timestamp in
         # the rest of the film. In milliseconds a 4-hour film still fits.
-        proc = subprocess.run(
-            [
-                "ffmpeg", "-v", "error", "-y", "-i", str(media_path),
-                "-filter_complex", f"[0:{stream_index}]settb=1/1000[o]", "-map", "[o]",
-                "-fps_mode", "passthrough", "-frame_pts", "1",
-                str(tmpdir / "sub_%09d.png"),
-            ],
-            capture_output=True, text=True, errors="replace",
-        )
+        # This read covers the whole film (the subtitle packets are spread
+        # through it), so over a network share it's minutes, not seconds:
+        # report how far it has got instead of sitting at one percentage.
+        total_bytes = 0
+        try:
+            total_bytes = media_path.stat().st_size
+        except OSError:
+            pass
+        duration_s = 0.0
+        try:
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "csv=p=0", str(media_path)],
+                capture_output=True, text=True, timeout=60,
+            )
+            duration_s = float(probe.stdout.strip() or 0)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        gb = total_bytes / 1024**3 if total_bytes else 0
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err:
+            proc = subprocess.Popen(
+                [
+                    "ffmpeg", "-v", "error", "-y", "-nostdin", "-progress", "pipe:1",
+                    "-i", str(media_path),
+                    "-filter_complex", f"[0:{stream_index}]settb=1/1000[o]", "-map", "[o]",
+                    "-fps_mode", "passthrough", "-frame_pts", "1",
+                    str(tmpdir / "sub_%09d.png"),
+                ],
+                stdout=subprocess.PIPE, stderr=err, text=True, errors="replace",
+            )
+            assert proc.stdout is not None
+            try:
+                last = 0.0
+                for line in proc.stdout:
+                    if not line.startswith("out_time_ms=") or not duration_s or not progress:
+                        continue
+                    try:
+                        secs = int(line.split("=", 1)[1]) / 1_000_000
+                    except ValueError:
+                        continue
+                    frac = min(secs / duration_s, 1.0)
+                    if frac - last >= 0.01:
+                        last = frac
+                        progress(
+                            0.45 * frac,
+                            f"reading subtitle images from the film: {frac * 100:.0f}%"
+                            + (f" of {gb:.1f} GB" if gb else ""),
+                        )
+                proc.wait()
+            finally:
+                if proc.poll() is None:  # cancelled mid-read
+                    proc.kill()
+                    proc.wait()
+            err.seek(0)
+            stderr_text = err.read()
         images = sorted(tmpdir.glob("sub_*.png"))
         if not images:
             raise RuntimeError(
                 f"no subtitle bitmaps rendered from stream {stream_index}:\n"
-                f"{proc.stderr[-800:]}"
+                f"{stderr_text[-800:]}"
             )
 
-        work = tmpdir / "ocr.png"
-        cues: list[Cue] = []
-        for n, image in enumerate(images, 1):
+        # Prepare every bitmap first (fast, OpenCV), then OCR the non-blank
+        # ones in parallel: one Tesseract process per image, run one at a
+        # time, was most of an hour per film. Cues are then built in order,
+        # because a blank frame ends the cue before it.
+        frames: list[tuple[int, Optional[Path]]] = []
+        for n, image in enumerate(images):
             try:
                 start_ms = int(image.stem.split("_")[1])
             except (IndexError, ValueError):
                 continue
-
             prepared = _prepare(image)
             if prepared is None:
-                # sub2video emits a blank frame when a cue stops being shown
-                if cues:
-                    cues[-1].endMs = max(cues[-1].startMs + MIN_CUE_MS, start_ms)
+                frames.append((start_ms, None))
                 continue
-
+            work = tmpdir / f"ocr_{n:06d}.png"
             cv2.imwrite(str(work), prepared)
+            frames.append((start_ms, work))
+
+        def ocr(path: Path) -> str:
             out = subprocess.run(
-                [tess, str(work), "stdout", "--psm", "6", "-l", "eng"],
+                [tess, str(path), "stdout", "--psm", "6", "-l", "eng"],
                 capture_output=True, text=True,
                 # Tesseract emits UTF-8; the Windows locale codepage would
                 # mangle every curly apostrophe into "â€™".
                 encoding="utf-8", errors="replace",
+                env={**os.environ, "OMP_THREAD_LIMIT": "1"},  # we parallelise ourselves
             )
-            text = _clean(out.stdout or "")
+            return _clean(out.stdout or "")
+
+        import concurrent.futures as cf
+
+        todo = [path for _, path in frames if path is not None]
+        texts: dict[Path, str] = {}
+        workers = max(2, min(OCR_WORKERS, (os.cpu_count() or 4)))
+        with cf.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ocr") as pool:
+            futures = {pool.submit(ocr, path): path for path in todo}
+            for n, fut in enumerate(cf.as_completed(futures), 1):
+                texts[futures[fut]] = fut.result()
+                if progress and (n % 50 == 0 or n == len(todo)):
+                    progress(0.45 + 0.55 * n / max(1, len(todo)),
+                             f"OCR {n}/{len(todo)} subtitle frames ({workers} at a time)")
+
+        cues: list[Cue] = []
+        for start_ms, path in frames:
+            if path is None:
+                # sub2video emits a blank frame when a cue stops being shown
+                if cues:
+                    cues[-1].endMs = max(cues[-1].startMs + MIN_CUE_MS, start_ms)
+                continue
+            text = texts.get(path, "")
             if text:
                 cues.append(Cue(start_ms, start_ms + MAX_CUE_MS, text))
-            if progress and (n % 100 == 0 or n == len(images)):
-                progress(n / len(images), f"OCR {n}/{len(images)} subtitle frames")
 
     for cue in cues:
         cue.endMs = min(max(cue.endMs, cue.startMs + MIN_CUE_MS), cue.startMs + MAX_CUE_MS)
