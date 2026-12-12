@@ -11,6 +11,10 @@ New entries are added automatically by the release workflow from the notes in
 [Releases page](../../releases) and in `manifest.json`.
 
 <!-- releases -->
+## 0.2.37.0 — 2026-12-12
+
+- Fixed "Re-apply filters" failing on films whose visual pass ran on the local model before Claude was the default ("no saved frame observations"). Re-apply now reads whatever the film's own last scan saved.
+
 ## 0.2.36.0 — 2026-12-12
 
 - DVD (image) subtitles are read with OCR several frames at a time (about 6 times faster), and the subtitle pass now shows how far it has got while it reads the film, instead of sitting on one percentage for many minutes.

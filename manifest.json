@@ -9,6 +9,14 @@
     "imageUrl": "",
     "versions": [
       {
+        "version": "0.2.37.0",
+        "changelog": "- Fixed \"Re-apply filters\" failing on films whose visual pass ran on the local model before Claude was the default (\"no saved frame observations\"). Re-apply now reads whatever the film's own last scan saved.",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://raw.githubusercontent.com/danielmhair/jellyfin-clean-media/main/plugin/releases/clean-media-0.2.37.0.zip",
+        "checksum": "add65a43cd01c75b7aede17e22c98fac",
+        "timestamp": "2026-12-12T22:23:36"
+      },
+      {
         "version": "0.2.36.0",
         "changelog": "- DVD (image) subtitles are read with OCR several frames at a time (about 6 times faster), and the subtitle pass now shows how far it has got while it reads the film, instead of sitting on one percentage for many minutes.",
         "targetAbi": "10.11.0.0",
