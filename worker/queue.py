@@ -127,7 +127,7 @@ class JobQueue:
         self._recover()
         self._workers = [
             threading.Thread(target=self._loop, args=(lane,), daemon=True, name=f"job-worker-{lane}")
-            for lane in ("vlm", "general", "render")
+            for lane in ("vlm", "general", "render", "cloud")
         ]
         for w in self._workers:
             w.start()
@@ -229,6 +229,13 @@ class JobQueue:
         pureframe analysis) shares the general lane, one at a time, exactly as
         the single worker loop behaved before lanes existed.
         """
+        if job.status == JobStatus.queued and (
+            job.engine in ("verify", "dialogue")
+            or (job.engine == "vlm" and job.options.get("backend") == "claude")
+        ):
+            # Claude passes use no local GPU and finish in minutes: they get
+            # their own lane so they never wait behind a day-long local pass.
+            return "cloud"
         if job.status == JobStatus.queued and job.engine == "vlm":
             return "vlm"
         if job.status == JobStatus.rendering:
@@ -256,7 +263,9 @@ class JobQueue:
             if job.status == JobStatus.rendering:
                 pass  # renders are never gated by the schedule
             elif job.status == JobStatus.queued:
-                if not allowed:
+                # The analysis-hours window protects this machine's GPU/CPU;
+                # a cloud pass barely touches either, so it isn't held.
+                if not allowed and self._lane_for(job) != "cloud":
                     continue
             else:
                 continue
@@ -295,6 +304,12 @@ class JobQueue:
                 if job is not None:
                     self._running_ids.add(job.id)
                     return job
+                if lane == "cloud":
+                    # Nothing time-based holds a cloud job (no schedule, no
+                    # GPU): every reason it could become runnable notifies
+                    # _cond, so the timeout is only a safety net.
+                    self._cond.wait(timeout=max(self._poll_s, 5.0))
+                    continue
                 self._announce_schedule_hold()
                 if lane == "general":
                     self._announce_gpu_hold()
@@ -316,6 +331,7 @@ class JobQueue:
                 job.status == JobStatus.queued
                 and job.id not in self._cancelled
                 and job.stage != "waiting for scheduled hours"
+                and self._lane_for(job) != "cloud"  # cloud jobs aren't held
             ):
                 job.stage = "waiting for scheduled hours"
                 self.store.save_job(job)
@@ -371,10 +387,24 @@ class JobQueue:
         # result back rather than burning GPU time on identical work. An
         # admin explicitly asking to re-run a "Done" pass means the opposite
         # — they want fresh findings — so force=True skips this reuse.
+        options = dict(req.options)
+        if req.engine == "vlm" and not options.get("backend"):
+            # Fix the backend at submit time, so the job's lane, its label in
+            # the queue and what it actually runs all agree even if the
+            # default changes while it waits.
+            from .settings import get_settings
+
+            options["backend"] = get_settings().visionBackend or "local"
         duplicate = (
-            None if req.force
+            None if req.force or not getattr(ENGINES[req.engine], "reuse_results", True)
             else self.store.find_completed_by_fingerprint(fingerprint, req.engine)
         )
+        if duplicate and duplicate.options.get("backend", "local") != options.get(
+            "backend", "local"
+        ):
+            # A finished local pass is not the Claude pass being asked for
+            # (or vice versa): different model, different findings.
+            duplicate = None
         if duplicate:
             log.info(
                 "job %s: reusing completed %s result for %s (no re-analysis)",
@@ -607,61 +637,72 @@ class JobQueue:
     # -- worker thread --------------------------------------------------------
 
     def _loop(self, lane: str) -> None:
+        # Nothing may end a lane's thread: an exception escaping here (a
+        # locked or briefly unreadable job DB, a row that no longer
+        # validates) would silently stop that lane for good while /api/health
+        # still says ok and its jobs sit "queued" forever.
         while True:
-            job = self._claim_next(lane)  # blocks until a runnable job is available
-            job_id = job.id
-            kind = self._kind_for(job)
-            if kind is None or job.status == JobStatus.cancelled:
-                # Raced to a terminal/cancelled state between select and claim.
-                with self._cond:
-                    self._running_ids.discard(job_id)
-                with self._cancel_lock:
-                    self._cancelled.discard(job_id)
-                continue
             try:
-                if kind == "analyze":
-                    self._analyze(job)
-                elif kind == "render_media":
-                    self._render_media(job)
-                else:
-                    self._render(job)
-            except JobPaused:
-                # The schedule window closed mid-run: re-queue to resume from the
-                # engine's checkpoint when it reopens, rather than fail or lose
-                # the work done so far. Its position is kept, so it holds its
-                # place in line and resumes first when the window reopens.
-                job = self.store.get_job(job_id) or job
-                job.status = JobStatus.queued
-                job.stage = "paused — outside scheduled hours"
-                self.store.save_job(job)
-                log.info(
-                    "job %s paused at %.0f%% (outside scheduled hours) - will resume",
-                    job_id, (job.progress or 0.0) * 100,
-                )
-            except JobCancelled:
-                # Requested stop, not a failure: record it as cancelled.
-                job = self.store.get_job(job_id) or job
-                job.status = JobStatus.cancelled
-                job.stage = "cancelled"
-                self.store.save_job(job)
-                log.info("job %s cancelled (%s on %s)", job_id, job.engine, _name(job))
-            except Exception as exc:  # noqa: BLE001 — job errors must not kill the worker
-                job = self.store.get_job(job_id) or job
-                job.status = JobStatus.failed
-                job.error = f"{exc}\n{traceback.format_exc(limit=3)}"
-                self.store.save_job(job)
-                log.error(
-                    "job %s FAILED (%s on %s): %s",
-                    job_id, job.engine, _name(job), exc, exc_info=True,
-                )
-            finally:
-                with self._cond:
-                    self._running_ids.discard(job_id)
-                    # Wake at once so the next job starts without waiting out a
-                    # full poll_s — matters for the FIFO-fast test cadence.
-                    self._cond.notify_all()
-                with self._cancel_lock:
-                    self._cancelled.discard(job_id)
+                self._loop_once(lane)
+            except Exception:  # noqa: BLE001
+                log.exception("queue lane %s hit an error; carrying on", lane)
+                self._sleep_fn(max(self._poll_s, 1.0))
+
+    def _loop_once(self, lane: str) -> None:
+        job = self._claim_next(lane)  # blocks until a runnable job is available
+        job_id = job.id
+        kind = self._kind_for(job)
+        if kind is None or job.status == JobStatus.cancelled:
+            # Raced to a terminal/cancelled state between select and claim.
+            with self._cond:
+                self._running_ids.discard(job_id)
+            with self._cancel_lock:
+                self._cancelled.discard(job_id)
+            return
+        try:
+            if kind == "analyze":
+                self._analyze(job)
+            elif kind == "render_media":
+                self._render_media(job)
+            else:
+                self._render(job)
+        except JobPaused:
+            # The schedule window closed mid-run: re-queue to resume from the
+            # engine's checkpoint when it reopens, rather than fail or lose
+            # the work done so far. Its position is kept, so it holds its
+            # place in line and resumes first when the window reopens.
+            job = self.store.get_job(job_id) or job
+            job.status = JobStatus.queued
+            job.stage = "paused — outside scheduled hours"
+            self.store.save_job(job)
+            log.info(
+                "job %s paused at %.0f%% (outside scheduled hours) - will resume",
+                job_id, (job.progress or 0.0) * 100,
+            )
+        except JobCancelled:
+            # Requested stop, not a failure: record it as cancelled.
+            job = self.store.get_job(job_id) or job
+            job.status = JobStatus.cancelled
+            job.stage = "cancelled"
+            self.store.save_job(job)
+            log.info("job %s cancelled (%s on %s)", job_id, job.engine, _name(job))
+        except Exception as exc:  # noqa: BLE001 — job errors must not kill the worker
+            job = self.store.get_job(job_id) or job
+            job.status = JobStatus.failed
+            job.error = f"{exc}\n{traceback.format_exc(limit=3)}"
+            self.store.save_job(job)
+            log.error(
+                "job %s FAILED (%s on %s): %s",
+                job_id, job.engine, _name(job), exc, exc_info=True,
+            )
+        finally:
+            with self._cond:
+                self._running_ids.discard(job_id)
+                # Wake at once so the next job starts without waiting out a
+                # full poll_s — matters for the FIFO-fast test cadence.
+                self._cond.notify_all()
+            with self._cancel_lock:
+                self._cancelled.discard(job_id)
 
     def _progress_cb(self, job: Job, resumable: bool = False):
         # Progress fires many times a second; log only when a new 10% decile is
@@ -700,6 +741,11 @@ class JobQueue:
                 log.debug("job %s: %s", job.id, stage)
             self.store.save_job(job)
 
+        def set_cost(usd: float) -> None:
+            """Record a cloud pass's spend; saved with the next tick."""
+            job.costUsd = round(float(usd), 4)
+
+        cb.set_cost = set_cost  # type: ignore[attr-defined]
         return cb
 
     def _await_schedule(self, job: Job) -> None:
@@ -726,9 +772,12 @@ class JobQueue:
 
     def _analyze(self, job: Job) -> None:
         engine = ENGINES[job.engine]
+        cloud_lane = self._lane_for(job) == "cloud"
         # Hold before starting so a pass never begins outside the window; a
-        # resumable pass can also pause mid-run (see _progress_cb).
-        self._await_schedule(job)
+        # resumable pass can also pause mid-run (see _progress_cb). Cloud
+        # passes are exempt (see _select_runnable).
+        if not cloud_lane:
+            self._await_schedule(job)
 
         job.status = JobStatus.running
         job.stage = "analyzing"
@@ -740,7 +789,9 @@ class JobQueue:
             Path(job.mediaPath),
             job.mediaFingerprint or "",
             job.options,
-            self._progress_cb(job, resumable=getattr(engine, "resumable", False)),
+            self._progress_cb(
+                job, resumable=getattr(engine, "resumable", False) and not cloud_lane
+            ),
         )
         self.store.save_timeline(job.id, timeline)
 
@@ -761,6 +812,20 @@ class JobQueue:
         timeline = self.store.get_timeline(job.id)
         if not timeline or not job.enginePlanPath:
             raise RuntimeError("no analysis results to render from")
+        # Act only on what an administrator approved. Decisions live in the
+        # film's sidecar (the review UI never writes the job DB), and the
+        # renderers treat "not rejected" as "do it" — so without this, every
+        # undecided detection from this engine would be cut or muted.
+        from .review import load_timeline
+
+        reviewed = load_timeline(Path(job.mediaPath))
+        approved = [
+            s for s in (reviewed.segments if reviewed else [])
+            if s.engine == job.engine and s.approved is True
+        ]
+        if not approved:
+            raise RuntimeError("nothing approved from this pass yet — approve findings in review first")
+        timeline = timeline.model_copy(update={"segments": approved})
 
         media = Path(job.mediaPath)
         output = Path(job.options.get("renderOutputPath") or clean_output_path(media))

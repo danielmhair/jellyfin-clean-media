@@ -217,6 +217,12 @@ class _FakePopen:
     def wait(self):
         return self.returncode
 
+    def poll(self):
+        return self.returncode  # already exited, like ffmpeg after writing
+
+    def kill(self):
+        pass
+
 
 def _mute_timeline():
     return Timeline(

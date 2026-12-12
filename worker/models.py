@@ -36,6 +36,11 @@ class Segment(BaseModel):
     # Engine-specific reference (e.g. PureFrame shot index) so edits can be
     # mapped back onto the engine's own plan file at render time.
     engineRef: Optional[str] = None
+    #: A second model's opinion of this finding, from the "check flagged"
+    #: pass: {"model", "verdict": confirmed|rejected|unsure, "note",
+    #: "category"?}. Advice only — it never sets ``approved``; the
+    #: administrator still decides.
+    verification: Optional[dict[str, Any]] = None
 
 
 class Timeline(BaseModel):
@@ -82,6 +87,8 @@ class Job(BaseModel):
     #: next and the order survives a reload and a worker restart. Unset on rows
     #: written before this existed; recovery derives one from ``createdAt``.
     queuePosition: Optional[int] = None
+    #: What this job spent on the Claude API, in USD (0 for local passes).
+    costUsd: float = 0.0
 
 
 class SegmentPatch(BaseModel):

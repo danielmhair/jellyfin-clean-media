@@ -171,9 +171,10 @@ def test_worker_exception_does_not_wedge_the_pass(tmp_path, monkeypatch):
     th.start()
     th.join(timeout=30)
     assert not th.is_alive(), "analyze() hung — a worker died without draining"
-    # It resolved every sample as a give-up: no crash, no findings, no hang.
-    assert "e" not in err, f"unexpected raise: {err.get('e')}"
-    assert result["tl"].segments == []
+    # It resolved every sample as a give-up without hanging — and then
+    # refused to report a "clean" film it never actually looked at.
+    assert "tl" not in result
+    assert "could not be judged" in str(err.get("e"))
 
 
 def test_one_host_raising_unexpectedly_still_completes_on_the_other(tmp_path, monkeypatch):

@@ -344,6 +344,40 @@ the list. Under the hood this is just the `CLEANMEDIA_VLM_HOSTS` env var, which
 both CLI runs and plugin-triggered jobs honor; the Windows service takes the
 same pool via `install-service.ps1 -VlmHosts`.
 
+### Optional: Claude for the visual pass and a second opinion
+
+Everything above runs on your own hardware. If a day per film on a small GPU is
+too slow, you can **opt in** to Anthropic's Claude API for two jobs. Nothing is
+sent unless you press a button on a film's review page, or choose Claude as the
+default visual backend.
+
+| | What it does | Model (default) | Typical cost |
+|---|---|---|---|
+| **Scan frames** | Judges every sampled frame (~36 per minute of film), same observations as the local pass | Claude Haiku 5.5 | ~$0.40 per film, a few minutes |
+| **Find missed words** | Reads the whole dialogue (subtitles + speech transcript) for swear words the word list missed (variants, minced forms, words Whisper softened like "God" → "gosh") and adds them as new findings, timed to the spoken word | Claude Opus 5.5 | ~$0.25 per film |
+| **Double-check** | Re-checks only the *undecided, flagged* findings: each scene as 3 frames, each word with its subtitle and speech-transcript context | Claude Opus 5.5 | cents per film, scales with what was flagged |
+
+The double-check marks each finding **confirmed / rejected / unsure** with a
+short reason. It catches misheard transcriptions ("duck") and non-profane uses
+("hell" about the afterlife, "God" in prayer). It is advice only: it never
+approves or rejects anything, so the reviewer still decides. "Cut all confirmed"
+and "Leave all rejected" make that one click each.
+
+Set it up on the plugin's **Advanced → Claude** card: API key (kept on the
+worker, never shown again), default visual backend, models, parallel requests,
+and a **per-film spending cap** (default $3; a pass that reaches it stops with
+its progress saved). Each review page shows the estimated price on every button,
+live progress, and what that film has cost so far. Claude passes run in their
+own queue lane, so they never wait behind a day-long local pass, and they ignore
+the analysis-hours schedule (they don't use this machine's GPU).
+
+**Parents' guide notes.** Each film's review page has a *Guide notes* box with
+links to IMDb, Kids-In-Mind, Common Sense Media and Plugged In. Those sites'
+terms don't allow fetching their text automatically, so paste what matters. The
+notes are stored beside the film (`<name>.cleanmedia-guide.txt`) and given to
+Claude as background about the whole film, never as evidence about a single
+frame.
+
 ---
 
 ## Scripts
@@ -431,6 +465,14 @@ installed engines and queue depth.
 The plugin returns no segments whenever the worker is unreachable, and it
 does so silently — playback just stops skipping. If Jellyfin is always on,
 the worker should be too.
+
+**Tray icon.** `install-service.ps1` also adds a tray icon to your sign-in
+startup. Run `.\scripts\install-tray.ps1` once to start it right away. Its dot
+is green when idle, blue when working (hover for the job and its progress), grey
+when paused, and red when the worker isn't answering. It pops up a note when a
+job finishes or fails. Right-click it to restart the worker (the safe elevated
+`-Restart`), pause or resume the queue, open the review page, or view recent
+activity. `install-tray.ps1 -Remove` takes it out of startup.
 
 From an **elevated** PowerShell in the repo root:
 

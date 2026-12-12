@@ -93,7 +93,9 @@ class Policy:
     flag_underwear: bool = True
     flag_any_kissing: bool = False
     # Categories reported for review but never treated as certain.
-    tentative: frozenset[str] = field(default_factory=lambda: frozenset({"suggestive"}))
+    tentative: frozenset[str] = field(
+        default_factory=lambda: frozenset({"suggestive", "needs_review"})
+    )
 
 
 def classify(obs: dict, policy: Policy | None = None) -> str | None:

@@ -240,11 +240,13 @@ public class WorkerClient
                 .ReadFromJsonAsync<Timeline>(cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
         {
-            // A worker that is asleep or unreachable must never break playback
-            // or block a library scan.
-            _logger.LogWarning(ex, "Clean Media worker unreachable at {Url}", config.WorkerUrl);
+            // A worker that is asleep or unreachable, a malformed worker URL, or
+            // a 200 that isn't our JSON (a proxy's error page) must never break
+            // playback or block a library scan. Only a cancellation Jellyfin
+            // itself asked for propagates.
+            _logger.LogWarning(ex, "Clean Media worker unreachable or answered badly at {Url}", config.WorkerUrl);
             return null;
         }
     }

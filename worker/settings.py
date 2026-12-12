@@ -18,6 +18,7 @@ warning rather than a quiet fallback.
 
 from __future__ import annotations
 
+import os
 import threading
 from typing import Optional
 
@@ -74,14 +75,44 @@ class WorkerSettings(BaseModel):
     # plugin can never leave it unreachable to re-enable later.
     supervisorEnabled: bool = True
 
+    # -- Claude (optional cloud backend; see worker/cloud.py) ---------------
+    # Which model judges frames in the visual pass: "local" is the Ollama
+    # pool above (private, free, slow); "claude" sends sampled frames to
+    # Anthropic (fast, paid, leaves the machine). Per film, a job's own
+    # ``backend`` option wins over this default.
+    visionBackend: str = "local"
+    claudeVisionModel: str = "claude-haiku-5-5"
+    # The bigger model that re-checks only what the first pass flagged.
+    claudeVerifyModel: str = "claude-opus-5-5"
+    # Parallel requests for a Claude pass. Requests are independent, so
+    # this is what makes a film take minutes instead of a day.
+    claudeConcurrency: int = 8
+    # Hard stop for one film's Claude spend (frames + checks), in USD. A
+    # pass that reaches it stops with its progress saved; raise it and
+    # re-queue to finish. 0 disables the cap.
+    claudeMaxUsdPerFilm: float = 3.0
+    # Write-only from the UI: GET returns "" plus anthropicKeySet, and a
+    # PUT with "" keeps the stored key (send CLEAR_KEY to remove it).
+    anthropicApiKey: str = ""
+
+
+#: Sent as anthropicApiKey to remove a stored key (an empty string keeps it,
+#: so saving unrelated settings from a page that never saw the key is safe).
+CLEAR_KEY = "__clear__"
+
 
 class SettingsView(BaseModel):
-    """The saved settings plus the real default text, for the UI to show."""
+    """The saved settings plus the real default text, for the UI to show.
+
+    The API key is never echoed back: ``settings.anthropicApiKey`` is always
+    empty here and ``anthropicKeySet`` says whether one is stored.
+    """
 
     settings: WorkerSettings
     vlmGuidanceDefault: dict[str, str] = Field(
         default_factory=lambda: dict(DEFAULT_FIELD_GUIDANCE)
     )
+    anthropicKeySet: bool = False
 
 
 def _load_from_disk() -> WorkerSettings:
@@ -103,14 +134,33 @@ def get_settings() -> WorkerSettings:
 
 
 def set_settings(new: WorkerSettings) -> WorkerSettings:
-    """Persist and cache new settings; returns the value stored."""
+    """Persist and cache new settings; returns the value stored.
+
+    Written to a temp file and swapped in, so a crash mid-save can't leave a
+    truncated settings.json (which would silently reset every setting).
+    """
     global _current
     with _lock:
+        if new.anthropicApiKey == "":
+            new = new.model_copy(update={"anthropicApiKey": get_settings().anthropicApiKey})
+        elif new.anthropicApiKey == CLEAR_KEY:
+            new = new.model_copy(update={"anthropicApiKey": ""})
+        if new.visionBackend not in ("local", "claude"):
+            new = new.model_copy(update={"visionBackend": "local"})
         DATA_DIR.mkdir(exist_ok=True)
-        _PATH.write_text(new.model_dump_json(indent=2), "utf-8")
+        tmp = _PATH.with_suffix(".json.tmp")
+        tmp.write_text(new.model_dump_json(indent=2), "utf-8")
+        os.replace(tmp, _PATH)
         _current = new
+    from . import cloud
+
+    cloud.reset_clients()
     return new
 
 
 def view() -> SettingsView:
-    return SettingsView(settings=get_settings())
+    current = get_settings()
+    return SettingsView(
+        settings=current.model_copy(update={"anthropicApiKey": ""}),
+        anthropicKeySet=bool(current.anthropicApiKey),
+    )

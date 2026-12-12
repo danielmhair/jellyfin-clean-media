@@ -238,6 +238,12 @@ def test_robocopy_parses_percent_from_carriage_returned_output(monkeypatch):
         def wait(self) -> None:
             pass
 
+        def poll(self) -> int:
+            return self.returncode  # already exited
+
+        def kill(self) -> None:
+            pass
+
     fake_output = "\t    New File  \t\t4096\tmovie.mkv\r  0%\r 45%\r100%\r"
     monkeypatch.setattr(
         staging.subprocess, "Popen", lambda *a, **k: FakeProc(fake_output)

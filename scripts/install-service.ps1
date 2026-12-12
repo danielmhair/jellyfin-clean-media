@@ -243,6 +243,20 @@ if ([string]::IsNullOrWhiteSpace($MediaRoots)) {
     $MediaRoots = Join-Path $repo 'movies'
 }
 
+# Same for HOW the task signs in. Without this, a bare -Restart (the tray's,
+# the Desktop icon's, the plugin's) silently re-registered an -AtLogon task
+# as S4U -- which has no network credentials, so a worker that had been
+# reading the NAS fine came back seeing no media at all.
+if (-not $AtLogon -and -not $UsePassword) {
+    $prior = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($prior) {
+        switch ([string]$prior.Principal.LogonType) {
+            'Interactive' { $AtLogon = $true; Write-Host "==> Keeping the existing sign-in mode: at logon (your session, NAS access)" }
+            'Password'    { $UsePassword = $true; Write-Host "==> Keeping the existing sign-in mode: stored password (you'll be asked for it again)" }
+        }
+    }
+}
+
 # --- checks: warn, don't block ----------------------------------------------
 # A NAS can be unmounted, or a GPU box turned off, at the exact moment this
 # runs -- the worker itself already tolerates an unreachable root/host, so
@@ -430,6 +444,15 @@ Write-Host "  media root $MediaRoots"
 
 Set-DesktopIcon
 Write-Host "  icon       $iconPath"
+# Keep the tray icon in the sign-in startup list (worker-tray.ps1). Startup
+# entry only: this script runs elevated, and the tray should run as you, not
+# as an elevated process -- it starts at your next sign-in, or right now via
+# .\scripts\install-tray.ps1.
+try {
+    & (Join-Path $PSScriptRoot 'install-tray.ps1') -TaskName $TaskName -Port $Port -NoStart
+} catch {
+    Write-Host "  tray       could not add to startup: $_"
+}
 
 # --- start and verify --------------------------------------------------------
 # Verify the invariant, not the exit code: a task that starts and immediately

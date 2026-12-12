@@ -221,6 +221,48 @@
                         </div>
 
                         <div class="scard" style="margin-top:16px;">
+                            <h3>Claude (optional cloud analysis)</h3>
+                            <p class="cdesc">Off by default. When on, sampled frames and flagged lines are sent to
+                                Anthropic's API, so they leave this machine. It's fast (minutes per film, not a day) and paid
+                                per use. Each film's review page shows the estimated price before anything is sent, and a
+                                pass stops at the per-film limit below.</p>
+                            <div class="field">
+                                <label class="lab" for="CmClaudeKey">API key</label>
+                                <input class="cminput" id="CmClaudeKey" type="password" autocomplete="off" placeholder="sk-ant-…" />
+                                <p class="help" id="CmClaudeKeyState">Stored on the worker only, never shown again. Leave blank to keep the current key.</p>
+                                <button class="cmbtn mini ghost" id="CmClaudeKeyClear" style="margin-top:4px;">Remove stored key</button>
+                            </div>
+                            <div class="field">
+                                <label class="lab" for="CmVisionBackend">Visual pass runs on</label>
+                                <select class="cminput" id="CmVisionBackend">
+                                    <option value="local">This machine (Ollama): private, free, slow</option>
+                                    <option value="claude">Claude: fast, paid, frames leave this machine</option>
+                                </select>
+                                <p class="help">The default for queued visual passes. A film's review page can always start a Claude scan on its own.</p>
+                            </div>
+                            <div class="field">
+                                <label class="lab" for="CmClaudeVisionModel">Frame model (judges every sampled frame)</label>
+                                <select class="cminput" id="CmClaudeVisionModel">
+                                    <option value="claude-haiku-5-5">Haiku 5.5: about $0.40 a film</option>
+                                    <option value="claude-sonnet-5-5">Sonnet 5.5: about $5 a film</option>
+                                </select>
+                            </div>
+                            <div class="field">
+                                <label class="lab" for="CmClaudeVerifyModel">Double-check model (re-checks only what was flagged)</label>
+                                <select class="cminput" id="CmClaudeVerifyModel">
+                                    <option value="claude-opus-5-5">Opus 5.5: most accurate</option>
+                                    <option value="claude-sonnet-5-5">Sonnet 5.5: about half the price</option>
+                                </select>
+                            </div>
+                            <div class="field" style="display:flex;gap:16px;flex-wrap:wrap;">
+                                <div><label class="lab" for="CmClaudeMaxUsd">Stop a film at (USD)</label>
+                                    <input class="cminput" id="CmClaudeMaxUsd" type="number" min="0" step="0.5" style="width:110px;" /></div>
+                                <div><label class="lab" for="CmClaudeConcurrency">Parallel requests</label>
+                                    <input class="cminput" id="CmClaudeConcurrency" type="number" min="1" max="32" step="1" style="width:110px;" /></div>
+                            </div>
+                        </div>
+
+                        <div class="scard" style="margin-top:16px;">
                             <h3>Detection policy</h3>
                             <div class="setrow first">
                                 <div class="switch" id="CmFlagMaleShirtless"><div class="knob"></div></div>
@@ -554,9 +596,11 @@
         subtitles: { label: 'Profanity · subtitles', tag: 'Subtitles', color: '#e0b344', glyph: '💬', kind: 'analyze', engine: 'subtitles' },
         whisper:   { label: 'Profanity · whisper',   tag: 'Whisper',   color: '#f0885a', glyph: '🎙', kind: 'analyze', engine: 'whisper' },
         vlm:       { label: 'Visual scenes',         tag: 'Visual',    color: '#b585ff', glyph: '👁', kind: 'analyze', engine: 'vlm' },
+        verify:    { label: 'Double-check · Claude', tag: 'Check',     color: '#5ad1a0', glyph: '✔', kind: 'analyze', engine: 'verify' },
+        dialogue:  { label: 'Missed words · Claude', tag: 'Sweep',     color: '#62c4e8', glyph: '🔎', kind: 'analyze', engine: 'dialogue' },
         render:    { label: 'Render clean copy',     tag: 'Render',    color: '#37c6cf', glyph: '🎬', kind: 'render', engine: 'render' }
     };
-    var ORDER = ['subtitles', 'whisper', 'vlm', 'render'];
+    var ORDER = ['subtitles', 'whisper', 'vlm', 'dialogue', 'verify', 'render'];
     function typeFor(engine) { return TYPES[engine] ? engine : 'render'; }
 
     var state = {
@@ -1224,8 +1268,8 @@
         } else {
             ps = passState(engine, st);
             if (ps.kind === 'busy') { note = 'Already in the queue for this film.'; disabled = true; canSel = false; }
-            else if (ps.kind === 'done') { note = 'Re-run to refresh findings.'; }
-            else { note = ''; }
+            else if (ps.kind === 'done') { note = engine === 'verify' ? 'Re-run to check findings added since.' : 'Re-run to refresh findings.'; }
+            else { note = engine === 'verify' ? 'Paid · sends only the undecided findings to Claude for a second opinion.' : engine === 'dialogue' ? 'Paid · Claude reads all the dialogue for words the word list missed (needs a profanity pass first).' : ''; }
         }
         return { engine: engine, def: t, ps: ps, note: note, disabled: disabled, canSel: canSel, sel: sel && canSel };
     }
@@ -1549,6 +1593,16 @@
         page.querySelector('#CmProfanityExtra').value = s.profanityExtraWords || '';
         page.querySelector('#CmSupervisorEnabled').classList.toggle('on', s.supervisorEnabled !== false);
         page.querySelector('#CmMediaRoots').value = s.mediaRoots || '';
+        page.querySelector('#CmClaudeKey').value = '';
+        state.clearClaudeKey = false;
+        page.querySelector('#CmClaudeKeyState').textContent = view && view.anthropicKeySet
+            ? 'A key is stored on the worker. Type a new one to replace it, or leave blank to keep it.'
+            : 'No key stored yet. Get one at console.anthropic.com. It is kept on the worker only.';
+        page.querySelector('#CmVisionBackend').value = s.visionBackend || 'local';
+        page.querySelector('#CmClaudeVisionModel').value = s.claudeVisionModel || 'claude-haiku-5-5';
+        page.querySelector('#CmClaudeVerifyModel').value = s.claudeVerifyModel || 'claude-opus-5-5';
+        page.querySelector('#CmClaudeMaxUsd').value = s.claudeMaxUsdPerFilm != null ? s.claudeMaxUsdPerFilm : 3;
+        page.querySelector('#CmClaudeConcurrency').value = s.claudeConcurrency || 8;
         updateMediaRootsWarning();
     }
 
@@ -1572,7 +1626,14 @@
             profanityIncludeMild: page.querySelector('#CmProfanityMild').classList.contains('on'),
             profanityIncludeBlasphemy: page.querySelector('#CmProfanityBlasphemy').classList.contains('on'),
             profanityExtraWords: page.querySelector('#CmProfanityExtra').value.trim(),
-            supervisorEnabled: page.querySelector('#CmSupervisorEnabled').classList.contains('on')
+            supervisorEnabled: page.querySelector('#CmSupervisorEnabled').classList.contains('on'),
+            visionBackend: page.querySelector('#CmVisionBackend').value,
+            claudeVisionModel: page.querySelector('#CmClaudeVisionModel').value,
+            claudeVerifyModel: page.querySelector('#CmClaudeVerifyModel').value,
+            claudeMaxUsdPerFilm: Math.max(0, parseFloat(page.querySelector('#CmClaudeMaxUsd').value) || 0),
+            claudeConcurrency: Math.min(32, Math.max(1, parseInt(page.querySelector('#CmClaudeConcurrency').value, 10) || 8)),
+            // Write-only: blank keeps the stored key, the sentinel removes it.
+            anthropicApiKey: state.clearClaudeKey ? '__clear__' : page.querySelector('#CmClaudeKey').value.trim()
         };
     }
 
@@ -2054,6 +2115,18 @@
     page.querySelector('#CmProfanityMild').onclick = function () { this.classList.toggle('on'); markDirty(); };
     page.querySelector('#CmProfanityBlasphemy').onclick = function () { this.classList.toggle('on'); markDirty(); };
     page.querySelector('#CmProfanityExtra').addEventListener('input', markDirty);
+    ['#CmClaudeKey', '#CmClaudeMaxUsd', '#CmClaudeConcurrency'].forEach(function (sel) {
+        page.querySelector(sel).addEventListener('input', function () { state.clearClaudeKey = false; markDirty(); });
+    });
+    ['#CmVisionBackend', '#CmClaudeVisionModel', '#CmClaudeVerifyModel'].forEach(function (sel) {
+        page.querySelector(sel).addEventListener('change', markDirty);
+    });
+    page.querySelector('#CmClaudeKeyClear').onclick = function () {
+        state.clearClaudeKey = true;
+        page.querySelector('#CmClaudeKey').value = '';
+        page.querySelector('#CmClaudeKeyState').textContent = 'The stored key will be removed when you save.';
+        markDirty();
+    };
     page.querySelector('#CmSupervisorEnabled').onclick = function () {
         var willEnable = !this.classList.contains('on');
         this.classList.toggle('on');

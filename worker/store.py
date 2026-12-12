@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -169,31 +170,48 @@ class Store:
         return None
 
     def _write_sidecar(self, job: Job, timeline: Timeline) -> None:
+        """Merge this job's findings into the film's sidecar.
+
+        Under the shared sidecar lock (a review edit landing mid-merge would
+        otherwise be lost) and through review.save_timeline (temp file +
+        atomic replace — a dropped share mid-write must not truncate every
+        decision on the film). Failures raise: a job whose findings never
+        reached the sidecar must show as failed, not "completed".
+        """
         # Imported here, not at module scope: review imports store for the
         # fingerprint, so a top-level import would be circular.
-        from .review import merge_segments
+        from .review import SIDECAR_LOCK, load_timeline, merge_segments, save_timeline
 
         media = Path(job.mediaPath)
-        sidecar = media.with_name(media.stem + ".cleanmedia.json")
-        try:
-            prior: list[Segment] = []
-            floor = 0
-            if sidecar.is_file():
-                existing = Timeline.model_validate_json(
-                    sidecar.read_text(encoding="utf-8")
-                )
-                prior, floor = existing.segments, existing.nextSegmentId
-            # Merge, never overwrite. This job ran one engine; the sidecar
-            # may hold another engine's findings and an administrator's own
-            # additions and decisions, none of which this job knows about.
-            segments = merge_segments(prior, timeline.segments, {job.engine}, floor)
-            merged = Timeline(
-                mediaFingerprint=timeline.mediaFingerprint,
-                segments=segments,
-                nextSegmentId=max((s.id for s in segments), default=0) + 1,
-            )
-            sidecar.write_text(
-                json.dumps(merged.model_dump(), indent=2), encoding="utf-8"
-            )
-        except OSError:
-            pass  # sidecar is best-effort; the DB remains the source of truth
+        last: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                with SIDECAR_LOCK:
+                    try:
+                        existing = load_timeline(media)
+                    except ValueError as exc:
+                        raise RuntimeError(
+                            f"{media.stem}.cleanmedia.json is unreadable ({exc}); "
+                            "not overwriting it — fix or remove it and re-run"
+                        ) from exc
+                    prior = existing.segments if existing else []
+                    floor = existing.nextSegmentId if existing else 0
+                    # Merge, never overwrite. This job ran one engine; the
+                    # sidecar may hold another engine's findings and an
+                    # administrator's own additions and decisions.
+                    segments = merge_segments(prior, timeline.segments, {job.engine}, floor)
+                    merged = Timeline(
+                        mediaFingerprint=timeline.mediaFingerprint,
+                        segments=segments,
+                        # Never below the old high-water mark, or a deleted
+                        # finding's id gets reused under a stale review tab.
+                        nextSegmentId=max(
+                            floor, max((s.id for s in segments), default=0) + 1
+                        ),
+                    )
+                    save_timeline(media, merged)
+                return
+            except OSError as exc:  # a share blip: try again before failing
+                last = exc
+                time.sleep(2 * (attempt + 1))
+        raise RuntimeError(f"could not write findings beside the film: {last}")

@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from pydantic import BaseModel
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
@@ -28,6 +29,7 @@ _LOG_FILE = configure_logging()
 log = get_logger("api")
 
 from .engines import ENGINES
+from .engines.verify_engine import VerifyEngine
 from .models import (
     BulkApproval,
     Job,
@@ -195,6 +197,7 @@ def _warm_media_index_logged() -> None:
 threading.Thread(
     target=_warm_media_index_logged, name="media-index-warm", daemon=True
 ).start()
+ENGINES["vlm"].health()  # starts the background Ollama probe now
 
 # Keep the "update available" cache fresh so /api/health never blocks on
 # GitHub. No-op in tests (see CLEANMEDIA_UPDATE_CHECK in worker/update.py).
@@ -292,7 +295,17 @@ def get_worker_settings() -> SettingsView:
 
 
 @app.put("/api/settings", response_model=SettingsView)
-def put_worker_settings(new: WorkerSettings) -> SettingsView:
+def put_worker_settings(body: dict) -> SettingsView:
+    """Update settings. Fields the caller didn't send keep their stored value:
+    an older plugin page that doesn't know a newer field must not silently
+    reset it to its default every time it saves."""
+    from pydantic import ValidationError
+
+    merged = {**worker_settings.get_settings().model_dump(), **body}
+    try:
+        new = WorkerSettings.model_validate(merged)
+    except ValidationError as exc:
+        raise HTTPException(422, exc.errors(include_url=False, include_context=False))
     saved = worker_settings.set_settings(new)
     extra_words = len([w for w in saved.profanityExtraWords.split(",") if w.strip()])
     log.info(
@@ -816,6 +829,151 @@ def add_segment(path: str, req: SegmentCreate) -> Segment:
     if segment is None:
         raise HTTPException(500, f"could not add a finding for {media}")
     return segment
+
+
+# ---------- Claude: guide notes, cost estimate, spend ----------
+
+
+def _film_or_404(path: str) -> Path:
+    media = resolve_media(path)
+    if media is None:
+        raise HTTPException(404, f"media not found: {path}")
+    return media
+
+
+def _guide_links(media: Path) -> dict[str, str]:
+    """Search links to the parents' guides. Their terms don't allow fetching
+    the text automatically, so the page links out and the admin pastes."""
+    from urllib.parse import quote_plus
+
+    title = media.parent.name if media.parent.name else media.stem
+    q = quote_plus(title)
+    return {
+        "IMDb parents guide": f"https://www.imdb.com/find/?q={q}&s=tt&ttype=ft",
+        "Kids-In-Mind": f"https://www.google.com/search?q={q}+site%3Akids-in-mind.com",
+        "Common Sense Media": f"https://www.commonsensemedia.org/search/{quote_plus(title)}",
+        "Plugged In": f"https://www.google.com/search?q={q}+site%3Apluggedin.com",
+    }
+
+
+class GuideBody(BaseModel):
+    text: str = ""
+
+
+@app.get("/api/guide")
+def get_guide(path: str) -> dict:
+    from .guide import MAX_CHARS, load_guide
+
+    media = _film_or_404(path)
+    return {"text": load_guide(media), "maxChars": MAX_CHARS, "links": _guide_links(media)}
+
+
+@app.put("/api/guide")
+def put_guide(path: str, body: GuideBody) -> dict:
+    from .guide import save_guide
+
+    media = _film_or_404(path)
+    text = save_guide(media, body.text)
+    log.info("guide notes %s for %s (%d chars)", "saved" if text else "cleared", media.name, len(text))
+    return {"text": text}
+
+
+#: Sampled frames per minute of film, measured over 40 real shot lists
+#: (35.9/min) — used before a film's shots have been detected.
+_FRAMES_PER_MIN = 36
+
+
+_frame_cache: dict[str, tuple[float, int, bool]] = {}
+
+
+def _frame_estimate(media: Path) -> tuple[int, bool]:
+    """Frames a visual pass would sample: exact from a saved shot list, else
+    from the runtime. Cached per film so the page's polling stays instant;
+    one ffprobe with a short timeout, never the retrying probe a render uses."""
+    from .shots import load_shots, sample_times
+
+    shots_file = media.with_name(media.stem + ".shots.json")
+    try:
+        stamp = shots_file.stat().st_mtime if shots_file.is_file() else 0.0
+    except OSError:
+        stamp = 0.0
+    hit = _frame_cache.get(str(media))
+    if hit and hit[0] == stamp:
+        return hit[1], hit[2]
+    frames, exact = 0, False
+    if stamp:
+        try:
+            frames = sum(len(sample_times(s, 2.5, 2)) for s in load_shots(shots_file))
+            exact = True
+        except (OSError, ValueError):
+            frames = 0
+    if not frames:
+        try:
+            out = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "csv=p=0", str(media)],
+                capture_output=True, text=True, timeout=10,
+            ).stdout.strip()
+            frames = int(float(out) / 60 * _FRAMES_PER_MIN)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            frames = 110 * _FRAMES_PER_MIN  # a typical feature
+    _frame_cache[str(media)] = (stamp, frames, exact)
+    return frames, exact
+
+
+@app.get("/api/cloud")
+def cloud_status(path: str) -> dict:
+    """Everything the review page's Claude panel shows for one film: whether
+    a key is set, what a pass would cost, what has been spent, and the
+    film's Claude jobs (for live progress)."""
+    from . import cloud
+    from .engines.vlm_engine import CLAUDE_FRAME_WIDTH, VLMEngine, _observe_prompt
+    from .guide import load_guide
+    media = _film_or_404(path)
+    stored = worker_settings.get_settings()
+
+    frames, exact = _frame_estimate(media)
+    system = VLMEngine._claude_system(_observe_prompt(), load_guide(media))
+    prompt_tokens = int(len(system) / 3.6)  # ~3.6 chars/token for English
+    timeline = timeline_for(media)
+    pending = [
+        s for s in (timeline.segments if timeline else [])
+        if s.approved is None and s.engine != "manual" and not s.verification
+    ]
+    scenes = sum(1 for s in pending if VerifyEngine._is_visual(s))
+    words = sum(1 for s in pending if not VerifyEngine._is_visual(s) and s.engine in ("whisper", "subtitles", "dialogue"))
+    estimate = cloud.estimate_film(
+        frames, prompt_tokens, CLAUDE_FRAME_WIDTH, round(CLAUDE_FRAME_WIDTH * 9 / 16),
+        stored.claudeVisionModel, stored.claudeVerifyModel, scenes, words,
+        runtime_min=frames / _FRAMES_PER_MIN,
+    )
+    estimate["dialogueReady"] = (
+        media.with_name(media.stem + ".whisper.json").is_file()
+        or any(media.parent.glob(media.stem + "*.srt"))
+    )
+    estimate["framesExact"] = exact
+
+    film_jobs = [j for j in jobs.store.list_jobs() if j.mediaPath == str(media)]
+    spent = round(sum(j.costUsd for j in film_jobs), 4)
+    cloud_jobs = [
+        {
+            "id": j.id, "engine": j.engine, "status": j.status, "progress": j.progress,
+            "stage": j.stage, "error": (j.error or "").split("\n")[0] or None,
+            "costUsd": j.costUsd, "createdAt": j.createdAt,
+        }
+        for j in film_jobs
+        if j.engine in ("verify", "dialogue") or j.options.get("backend") == "claude"
+    ][:6]
+    return {
+        "configured": cloud.configured(),
+        "backend": stored.visionBackend,
+        "visionModel": stored.claudeVisionModel,
+        "verifyModel": stored.claudeVerifyModel,
+        "maxUsdPerFilm": stored.claudeMaxUsdPerFilm,
+        "estimate": estimate,
+        "spentUsd": spent,
+        "jobs": cloud_jobs,
+    }
 
 
 @app.get("/api/segments", response_model=Timeline)

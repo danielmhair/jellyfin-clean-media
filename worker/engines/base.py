@@ -25,6 +25,11 @@ class EngineAdapter(ABC):
     # left to finish. Default False; a resumable engine opts in.
     resumable: bool = False
 
+    # Whether an unforced re-submit of an unchanged file may hand back the
+    # last completed job instead of running again. False for passes whose
+    # input is the film's *findings* (which change), not just the file.
+    reuse_results: bool = True
+
     @abstractmethod
     def version(self) -> str: ...
 

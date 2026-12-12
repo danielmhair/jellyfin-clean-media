@@ -42,18 +42,21 @@ def discover(patterns: list[str]) -> list[Path]:
         else:
             found += [Path(p) for p in sorted(glob.glob(pattern)) if Path(p).is_file()]
     # A rendered copy is an output, never an input.
-    return [p for p in dict.fromkeys(found) if "(Clean)" not in p.name]
+    from .cleancopy import is_clean_copy
+
+    return [
+        p for p in dict.fromkeys(found)
+        if "(Clean)" not in p.name and not is_clean_copy(p)
+    ]
 
 
 def analyze_one(
     media: Path, engines: list[str], options: dict, force: bool
 ) -> Timeline | None:
-    sidecar = media.with_name(media.stem + ".cleanmedia.json")
-    prior: list[Segment] = []
-    floor = 0
-    if sidecar.exists():
-        existing = Timeline.model_validate_json(sidecar.read_text(encoding="utf-8"))
-        prior, floor = existing.segments, existing.nextSegmentId
+    from .review import load_timeline
+
+    existing = load_timeline(media)  # raises on a corrupt sidecar: never overwrite one
+    prior: list[Segment] = existing.segments if existing else []
     present = {s.engine for s in prior}
 
     fingerprint = media_fingerprint(media)
@@ -90,16 +93,24 @@ def analyze_one(
         ran.add(name)
 
     # Merge rather than overwrite: findings from engines that did not run,
-    # and anything added by hand, must survive a re-analysis.
-    merged = merge_segments(prior, fresh, ran, floor)
-    if not merged:
-        return None
-    timeline = Timeline(
-        mediaFingerprint=fingerprint,
-        segments=merged,
-        nextSegmentId=max(s.id for s in merged) + 1,
-    )
-    sidecar.write_text(json.dumps(timeline.model_dump(), indent=2), encoding="utf-8")
+    # and anything added by hand, must survive a re-analysis. Re-read the
+    # sidecar now, under the shared lock: a pass can run for hours, and any
+    # decision a reviewer made meanwhile is in the file, not in ``prior``.
+    from .review import SIDECAR_LOCK, save_timeline
+
+    with SIDECAR_LOCK:
+        current = load_timeline(media)
+        latest = current.segments if current else []
+        floor = current.nextSegmentId if current else 0
+        merged = merge_segments(latest, fresh, ran, floor)
+        if not merged:
+            return None
+        timeline = Timeline(
+            mediaFingerprint=fingerprint,
+            segments=merged,
+            nextSegmentId=max(floor, max(s.id for s in merged) + 1),
+        )
+        save_timeline(media, timeline)  # temp file + atomic replace
     return timeline
 
 
@@ -157,7 +168,11 @@ def main(argv: list[str] | None = None) -> int:
     started = time.time()
     for n, media in enumerate(films, 1):
         print(f"[{n}/{len(films)}] {media.name}", flush=True)
-        timeline = analyze_one(media, engines, options, args.force)
+        try:
+            timeline = analyze_one(media, engines, options, args.force)
+        except Exception as exc:  # noqa: BLE001 — one bad film must not stop the batch
+            print(f"    FAILED — {exc}", flush=True)
+            continue
         if timeline:
             actions = {}
             for segment in timeline.segments:

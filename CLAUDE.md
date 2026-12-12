@@ -57,9 +57,13 @@ spoken word while keeping music/ambient, windowed per finding, render-only.
   `queue.py` (job queue), `schedule.py` (analysis-hours gating),
   `cleancopy.py` (where a clean copy goes, and how to get back from one to
   the film it was rendered from).
+  `cloud.py` (the opt-in Claude API: pricing, errors, cost meter, estimates),
+  `guide.py` (per-film pasted parents'-guide notes).
 - `worker/engines/` — one adapter per detector behind a common interface
   (`base.py`): `subtitle_engine` (profanity from subs), `whisper_engine`,
-  `vlm_engine` (Ollama Qwen3-VL vision), `pureframe_engine`, `vobsub` (OCR),
+  `vlm_engine` (Ollama Qwen3-VL vision, or Claude Haiku via
+  `backend: claude`), `verify_engine` (Opus second opinion on flagged
+  findings; advice only, never approves), `pureframe_engine`, `vobsub` (OCR),
   `mute_render`, `voice_render` (Demucs voice-only mute), `profanity` (word
   lists), `subtitles` (SRT parse).
 - `plugin/Jellyfin.Plugin.CleanMedia/` — the Jellyfin plugin (C#, net9.0).
@@ -86,6 +90,9 @@ themselves. `scripts/setup.sh` once, then:
   re-applies changed `-MediaRoots`/`-VlmHosts` now (it used to silently kick
   the existing process without them — same bug found and fixed on the macOS
   side first, see below).
+- `scripts/worker-tray.ps1` / `install-tray.ps1` — Windows tray icon (status,
+  restart via the elevated `-Restart`, pause, log); added to startup by
+  `install-service.ps1`.
 - `scripts/install-service.sh` — run the worker at login on macOS (`launchd`).
   `install.sh` also drops a **"Clean Media Worker" Desktop icon** from
   [scripts/worker-icon-template.command](scripts/worker-icon-template.command)

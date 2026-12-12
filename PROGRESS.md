@@ -291,6 +291,72 @@ its box (`[ ]` → `[x]`), and move the **← NEXT** marker on.
 
 ## Recent changes
 
+### Claude backends, second-opinion pass, robustness sweep, tray icon (2026-12-11/12, worker + plugin)
+
+**Not yet deployed or run against a real film with a real key.** Unit-tested
+(stubbed API), plus one end-to-end run against the real API with a
+deliberately invalid key: the scan stopped at once with the reason shown on
+the page.
+
+- **Claude visual backend** (`worker/cloud.py`, `vlm_engine.py`): the frame pool
+  gained a `claude` pseudo-host, so it keeps resume, checkpoints, scene grouping
+  and the give-up guard. Haiku 5.5, thinking off, structured outputs, cached
+  system prompt. A 768px frame is ~450 image tokens, estimated ~$0.0001/frame,
+  ~$0.40/film. Declines become `needs_review` (tentative), never silent
+  negatives. A bad key or no credit stops the pass at once; there is a per-film
+  USD cap; spend is stored on the job (`Job.costUsd`) and in the checkpoint, so
+  resumes total correctly.
+- **Verify engine** (`engines/verify_engine.py`): Opus 5.5 re-checks undecided,
+  unverified findings. Scenes go as 3 frames; words go in batches of 20 with
+  subtitle plus `.whisper.json` context. Writes `Segment.verification` under the
+  sidecar lock. Never sets `approved`. Never deduplicated (`reuse_results=False`).
+- **Cloud queue lane**: Claude scans and checks bypass the schedule and the vlm
+  lane. The lane waits on notifications rather than fast polling, because extra
+  polling broke the schedule tests' timing.
+- **Missed-word sweep** (`engines/dialogue_engine.py`, engine `dialogue`): for
+  recall, not precision. The double-check only sees what the list flagged, so
+  this pass sends the whole dialogue (both transcripts, interleaved by time, 300
+  lines per request) to Opus and adds what isn't already flagged nearby. The
+  model also returns `speech_word`, how Whisper wrote the word ("gosh"), so a
+  subtitle-only find still gets the spoken word's timing; otherwise the timing
+  falls back to the line or an estimate, marked at confidence 0.5. It respects
+  the mild/blasphemy/extra-word settings.
+- **Not measured yet**: whether Haiku's frame judgements beat the local
+  qwen3-vl on your films. `eval/build_corpus.py` builds the labelled clip set;
+  the comparison harness (`eval/run_comparison.py`, from the VidAngel PRD) is
+  the next piece to build.
+- **Guide notes** (`worker/guide.py`, `/api/guide`) and **`/api/cloud`** (estimate,
+  spend, the film's Claude jobs; ~50 ms, cached frame estimate).
+- **Robustness (from a code review)**: one `SIDECAR_LOCK` around every sidecar
+  read-modify-write, including the queue's merge, which is now atomic and
+  raises instead of swallowing; decisions carry over by span when there's no
+  engineRef; the visual pass fails instead of finishing with >2% unjudged frames;
+  atomic settings, shots and checkpoint writes, with a corrupt cache rebuilt;
+  renders always write `.cm-partial`, swap in with retry, and kill ffmpeg on
+  cancel; robocopy is killed on cancel; queue lanes survive exceptions; the
+  per-job render only uses approved sidecar findings; the plugin's segment fetch
+  catches all non-cancel errors; the settings PUT merges.
+- **Still open from that review**: the worker has no auth and no path
+  confinement while bound to 0.0.0.0 (anyone on the LAN can change settings or
+  write files); `/api/stream` setup runs on the event loop; the shot-coverage
+  stretch tolerance is loose (accepts up to 1.5×); `/api/segments`
+  fingerprints films with no sidecar; stale `*.cm-partial*` files aren't swept on
+  recovery; `/api/health` takes ~4 s when Ollama is down.
+- **Page-load speed** (measured on the real 3,011-file NAS library): the index
+  walk took 84s inside the first request after any restart or every 30 min; the
+  work-list's 124 sidecar reads took 54s more, one at a time. Now the walk is a
+  breadth-first `os.scandir` across 16 threads (10-22s), serves stale while it
+  revalidates in the background, and is never on a request's path except the
+  very first build or a change of media roots. Summaries are keyed by the
+  sidecar's (mtime, size) taken free from the Windows directory listing,
+  persisted to `data/review-summaries.json`, and read in parallel. Result: 4.7s
+  cold, 0s after a restart, ~13ms warm. `/api/health` went from 4.2s to
+  instant (Ollama probed in the background every 30s), and Ollama requests use
+  127.0.0.1, because Windows "localhost" tries IPv6 first and the refused
+  attempt costs ~2s before every frame request when Ollama listens on IPv4 only.
+- **Tray icon** (`scripts/worker-tray.ps1`, `install-tray.ps1`). Self-tested
+  online and offline; not yet installed on the user's machine.
+
 ### Review page rebuilt as the "Studio" workspace (2026-08-13/14, worker)
 
 The worker review page (`GET /api/review`) has been **replaced** by a single

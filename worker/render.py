@@ -14,6 +14,7 @@ track, so subtitles are dropped when a skip is present.
 from __future__ import annotations
 
 import os
+import time
 import subprocess
 import tempfile
 from pathlib import Path
@@ -256,15 +257,12 @@ def _run_render(
     # all. Write beside the target and swap in only once the new file is
     # complete: the old copy stays playable throughout, at the cost of holding
     # both for the length of the render.
+    # Always write beside the target and swap in at the end — for a fresh
+    # copy too. A render killed partway (update, reboot) must never leave a
+    # truncated file under the real name, where Jellyfin lists it as a
+    # playable version and the status grid reports a clean copy exists.
     final_path = output_path
-    try:
-        in_place = output_path.exists()
-    except OSError:
-        in_place = False
-    if in_place:
-        output_path = final_path.with_name(
-            f"{final_path.stem}.cm-partial{final_path.suffix}"
-        )
+    output_path = final_path.with_name(f"{final_path.stem}.cm-partial{final_path.suffix}")
 
     # ffmpeg writes to local disk, never straight to the share: a render runs
     # for hours, same shape as the sequential read staged in worker/staging.py,
@@ -304,16 +302,23 @@ def _run_render(
                     errors="replace",
                 )
                 assert proc.stdout is not None
-                for line in proc.stdout:
-                    if line.startswith("out_time_ms=") and duration_s:
-                        try:
-                            secs = int(line.split("=", 1)[1]) / 1_000_000
-                        except ValueError:
-                            continue
-                        progress(
-                            min(secs / duration_s, 0.99), f"rendered {secs / 60:.1f} min"
-                        )
-                proc.wait()
+                try:
+                    for line in proc.stdout:
+                        if line.startswith("out_time_ms=") and duration_s:
+                            try:
+                                secs = int(line.split("=", 1)[1]) / 1_000_000
+                            except ValueError:
+                                continue
+                            progress(
+                                min(secs / duration_s, 0.99), f"rendered {secs / 60:.1f} min"
+                            )
+                    proc.wait()
+                finally:
+                    # A cancel raises out of progress(): stop ffmpeg too, or it
+                    # keeps encoding (and holding the file) with nobody waiting.
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
                 if proc.returncode != 0:
                     err.seek(0)
                     raise RuntimeError(f"ffmpeg render failed:\n{err.read()[-2000:]}")
@@ -323,17 +328,31 @@ def _run_render(
             # local_output copies write_path -> output_path on a clean exit
             # from this block, and skips it entirely if we raised above.
     except BaseException:
-        # For a local (unstaged) output_path this is the very file ffmpeg was
-        # writing — never leave a half file behind. For a network path,
-        # local_output() never touched it, so this is a harmless no-op.
-        if in_place:
+        # Never leave a half file behind (a no-op if nothing was written).
+        try:
             output_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
 
-    if in_place:
-        # Same directory, so this is a rename: the old copy is replaced only
-        # now that a complete new one exists.
-        os.replace(output_path, final_path)
+    # Same directory, so this is a rename: the old copy is replaced only now
+    # that a complete new one exists. Renaming over a copy Jellyfin is
+    # streaming briefly fails on Windows/SMB — retry for a couple of minutes
+    # rather than throw away hours of rendering at the last step.
+    for attempt in range(40):
+        try:
+            os.replace(output_path, final_path)
+            break
+        except PermissionError:
+            if attempt == 39:
+                kept = final_path.with_name(f"{final_path.stem} (new){final_path.suffix}")
+                os.replace(output_path, kept)
+                raise RuntimeError(
+                    f"{final_path.name} is in use (being played?), so the new copy "
+                    f"was saved as {kept.name} — stop playback and re-render to replace it"
+                )
+            progress(0.995, "waiting for the old copy to be released…")
+            time.sleep(3)
 
     progress(1.0, f"wrote {final_path.name}")
     return final_path

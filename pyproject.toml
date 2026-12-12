@@ -18,6 +18,7 @@ dependencies = [
     # IANA timezone database for zoneinfo — Windows ships no system tz data, so
     # the analysis schedule's timezone lookups need this package present.
     "tzdata>=2024.1",
+    "anthropic>=1.0",
 ]
 
 [dependency-groups]

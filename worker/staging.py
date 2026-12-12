@@ -195,25 +195,33 @@ def _robocopy(
     assert proc.stdout is not None
     tail: list[str] = []
     buf = ""
-    while True:
-        ch = proc.stdout.read(1)
-        if ch == "":
-            break
-        if ch not in "\r\n":
-            buf += ch
-            continue
-        line = buf.strip()
-        buf = ""
-        if not line:
-            continue
-        tail.append(line)
-        del tail[:-40]
-        if line.endswith("%"):
-            try:
-                on_percent(float(line[:-1]))
-            except ValueError:
-                pass
-    proc.wait()
+    try:
+        while True:
+            ch = proc.stdout.read(1)
+            if ch == "":
+                break
+            if ch not in "\r\n":
+                buf += ch
+                continue
+            line = buf.strip()
+            buf = ""
+            if not line:
+                continue
+            tail.append(line)
+            del tail[:-40]
+            if line.endswith("%"):
+                try:
+                    on_percent(float(line[:-1]))
+                except ValueError:
+                    pass
+        proc.wait()
+    finally:
+        # A cancel raises out of on_percent(): stop robocopy too, or it keeps
+        # copying gigabytes into a temp folder nothing will ever clean up
+        # (the cleanup can't delete a file robocopy still holds open).
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
     if proc.returncode >= 8:
         raise OSError(
             f"robocopy failed (exit {proc.returncode}) staging {src.name}:\n"

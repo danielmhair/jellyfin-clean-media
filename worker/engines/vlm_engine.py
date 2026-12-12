@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
+from .. import cloud
 from ..models import Segment, Timeline
 from ..policy import DEFAULT_FIELD_GUIDANCE, OBSERVATIONS, Policy, classify, observe_json_footer
 from ..settings import get_settings
@@ -38,7 +39,10 @@ from ..shots import Shot, detect_shots, load_shots, sample_times, save_shots
 from .base import EngineAdapter, ProgressCb
 
 # Most serious first, so a shot is described by its worst moment.
-_SEVERITY = {"sexual_activity": 3, "nudity": 2, "intense_kissing": 1, "suggestive": 0}
+_SEVERITY = {
+    "sexual_activity": 3, "nudity": 2, "intense_kissing": 1,
+    "needs_review": 0, "suggestive": 0,
+}
 
 
 def _severity(category: str) -> int:
@@ -57,6 +61,16 @@ DEFAULT_NUM_GPU = 37
 # Frames are downscaled before inference: image size drives visual token
 # count, which dominates latency far more than model size does.
 FRAME_WIDTH = 512
+# Claude bills ~ceil(w/28)*ceil(h/28) tokens per image and isn't VRAM-bound,
+# so its frames go out sharper: 768x432 is ~450 tokens (~$0.00005 on Haiku).
+CLAUDE_FRAME_WIDTH = 768
+# The pool's pseudo-host for the Claude backend. Every worker thread on it is
+# one in-flight API request; the real parallelism is claudeConcurrency.
+CLAUDE_HOST = "claude"
+# A pass that couldn't judge more than this share of its frames failed, even
+# if every request "returned" — finishing with holes would report a clean
+# film that was never looked at.
+MAX_GIVE_UP_SHARE = 0.02
 
 # Whether this machine's own GPU is currently driving inference for a running
 # visual pass. Whisper (and the subtitle engine's precise-timing pass) load
@@ -94,6 +108,39 @@ def _local_host_worker_stopped() -> None:
     global _local_workers
     with _local_lock:
         _local_workers -= 1
+
+
+def _fmt_eta(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return f"{seconds}s"
+    if seconds < 5400:
+        return f"{round(seconds / 60)} min"
+    return f"{seconds / 3600:.1f} h"
+
+
+def _loopback(host: str) -> str:
+    """Use 127.0.0.1 for localhost. Ollama listens on IPv4 only by default,
+    and on Windows "localhost" tries IPv6 first: the refused attempt costs
+    ~2s before every request (urllib keeps no connection open between them)."""
+    return host.replace("://localhost:", "://127.0.0.1:").replace("://localhost/", "://127.0.0.1/")
+
+
+_HEALTH_TTL_S = 30.0
+_health_lock = threading.Lock()
+_health_state: dict[str, Any] = {"result": None, "at": 0.0, "probing": False}
+
+
+def _probe_ollama() -> None:
+    try:
+        with urllib.request.urlopen(f"{_loopback(DEFAULT_HOST)}/api/tags", timeout=3) as r:
+            tags = json.loads(r.read())
+        models = [m["name"] for m in tags.get("models", [])]
+        result = {"available": True, "host": DEFAULT_HOST, "models": models}
+    except Exception as exc:  # noqa: BLE001
+        result = {"available": False, "error": f"no Ollama at {DEFAULT_HOST}: {exc}"}
+    with _health_lock:
+        _health_state.update(result=result, at=time.monotonic(), probing=False)
 
 
 def _prompt_digest(prompt: str) -> str:
@@ -225,13 +272,23 @@ class VLMEngine(EngineAdapter):
         return hosts or [DEFAULT_HOST]
 
     def health(self) -> dict[str, Any]:
-        try:
-            with urllib.request.urlopen(f"{DEFAULT_HOST}/api/tags", timeout=3) as r:
-                tags = json.loads(r.read())
-            models = [m["name"] for m in tags.get("models", [])]
-            return {"available": True, "host": DEFAULT_HOST, "models": models}
-        except Exception as exc:
-            return {"available": False, "error": f"no Ollama at {DEFAULT_HOST}: {exc}"}
+        """Last known Ollama status, answered instantly.
+
+        /api/health is polled constantly (plugin, tray, review page), and a
+        refused connection on Windows loopback takes 2-4s — so probing inline
+        made every health call that slow whenever Ollama was off. The probe
+        runs in the background at most every _HEALTH_TTL_S seconds instead.
+        """
+        now = time.monotonic()
+        with _health_lock:
+            cached, at = _health_state["result"], _health_state["at"]
+            stale = cached is None or now - at > _HEALTH_TTL_S
+            if stale and not _health_state["probing"]:
+                _health_state["probing"] = True
+                threading.Thread(target=_probe_ollama, name="ollama-health", daemon=True).start()
+        if cached is None:
+            return {"available": False, "checking": True, "host": DEFAULT_HOST}
+        return cached
 
     def capabilities(self) -> dict[str, Any]:
         return {
@@ -268,15 +325,23 @@ class VLMEngine(EngineAdapter):
 
     # -- frame extraction ---------------------------------------------------
 
-    def _grab(self, media_path: Path, when_s: float) -> Optional[bytes]:
-        proc = subprocess.run(
-            [
-                "ffmpeg", "-v", "error", "-ss", f"{when_s:.3f}", "-i", str(media_path),
-                "-frames:v", "1", "-vf", f"scale={FRAME_WIDTH}:-2",
-                "-f", "image2pipe", "-vcodec", "mjpeg", "-",
-            ],
-            capture_output=True,
-        )
+    def _grab(
+        self, media_path: Path, when_s: float, width: int = FRAME_WIDTH
+    ) -> Optional[bytes]:
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-v", "error", "-ss", f"{when_s:.3f}", "-i", str(media_path),
+                    "-frames:v", "1", "-vf", f"scale={width}:-2",
+                    "-f", "image2pipe", "-vcodec", "mjpeg", "-",
+                ],
+                capture_output=True,
+                # A wedged read on a dropped share must not hang a pool
+                # thread (and with it, the whole pass) forever.
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            return None
         return self._boost_if_dark(proc.stdout) if proc.stdout else None
 
     @staticmethod
@@ -358,7 +423,7 @@ class VLMEngine(EngineAdapter):
         for attempt in range(4):
             try:
                 req = urllib.request.Request(
-                    f"{host}/api/chat",
+                    f"{_loopback(host)}/api/chat",
                     data=payload,
                     headers={"Content-Type": "application/json"},
                 )
@@ -384,6 +449,73 @@ class VLMEngine(EngineAdapter):
         except json.JSONDecodeError:
             return {"detected": False, "_unparsed": content[:200]}
 
+    # -- Claude backend -----------------------------------------------------
+
+    @staticmethod
+    def _claude_schema() -> dict:
+        props: dict[str, Any] = {k: {"type": "boolean"} for k in OBSERVATIONS}
+        props["description"] = {"type": "string"}
+        props["guide_match"] = {"type": "string"}
+        return {
+            "type": "object",
+            "properties": props,
+            "required": [*OBSERVATIONS, "description", "guide_match"],
+            "additionalProperties": False,
+        }
+
+    @staticmethod
+    def _claude_system(prompt: str, guide: str) -> str:
+        """The frame prompt, plus the film's guide as clearly-fenced context.
+
+        The guide describes the WHOLE film. It is offered so a known scene is
+        recognised when it is on screen, and the model is told plainly that
+        it is not evidence about this frame — priming every bedroom shot into
+        a sex scene is the failure this wording exists to prevent.
+        """
+        text = prompt + (
+            "\n\nAlso fill \"guide_match\": if the frame plainly shows one of the "
+            "scenes listed in the film's content notes below, quote that note in "
+            "under 10 words; otherwise an empty string."
+        )
+        if guide:
+            text += (
+                "\n\n<film_content_notes>\n"
+                "A parents' guide for this whole film. It says what happens "
+                "somewhere in the film, not in this frame. Judge every field "
+                "only on what is visible in this frame.\n\n"
+                + guide
+                + "\n</film_content_notes>"
+            )
+        else:
+            text += "\n\n(No content notes for this film: leave guide_match empty.)"
+        return text
+
+    def _ask_claude(self, model: str, jpeg: bytes, system: str, meter) -> dict:
+        from .. import cloud
+
+        verdict = cloud.ask_json(
+            model,
+            system,
+            [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": base64.b64encode(jpeg).decode(),
+                    },
+                },
+                {"type": "text", "text": "Report this frame."},
+            ],
+            self._claude_schema(),
+            meter=meter,
+            max_tokens=400,
+            effort="low",
+        )
+        # A decline is not "nothing here": it is a frame the model would not
+        # judge, which is exactly the kind a person should look at.
+        return {"_refused": True} if verdict is None else verdict
+
     # -- analysis -----------------------------------------------------------
 
     def analyze(
@@ -393,12 +525,20 @@ class VLMEngine(EngineAdapter):
         options: dict[str, Any],
         progress: ProgressCb,
     ) -> tuple[Timeline, Optional[Path]]:
-        hosts = self._hosts(options)
-        # In-flight requests per host. One is right for a single small GPU (it
-        # can only run one inference at a time); a bigger card can sometimes
-        # overlap two. The real parallelism here is across hosts.
-        per_host = max(1, int(options.get("concurrencyPerHost", 1)))
-        model = options.get("model", DEFAULT_MODEL)
+        stored = get_settings()
+        backend = str(options.get("backend") or stored.visionBackend or "local").lower()
+        use_claude = backend == "claude"
+        if use_claude:
+            hosts = [CLAUDE_HOST]
+            per_host = max(1, min(32, int(options.get("concurrency", stored.claudeConcurrency))))
+            model = options.get("model") or stored.claudeVisionModel
+        else:
+            hosts = self._hosts(options)
+            # In-flight requests per host. One is right for a single small GPU (it
+            # can only run one inference at a time); a bigger card can sometimes
+            # overlap two. The real parallelism here is across hosts.
+            per_host = max(1, int(options.get("concurrencyPerHost", 1)))
+            model = options.get("model", DEFAULT_MODEL)
         max_gap = float(options.get("maxGapS", 2.5))
         action = options.get("action", "skip")
         num_ctx = int(options.get("numCtx", 2048))
@@ -416,22 +556,38 @@ class VLMEngine(EngineAdapter):
         cache = Path(options["shots"]) if options.get("shots") else media_path.with_name(
             media_path.stem + ".shots.json"
         )
+        shots = None
         if cache.exists():
-            shots = load_shots(cache)
-            progress(0.02, f"loaded {len(shots)} cached shots")
-        else:
+            try:
+                shots = load_shots(cache)
+                progress(0.02, f"loaded {len(shots)} cached shots")
+            except (ValueError, TypeError, OSError) as exc:
+                # A damaged cache is just a cache: rebuild it rather than
+                # failing this film's visual pass forever.
+                progress(0.0, f"shot cache unreadable ({exc}); detecting again")
+                shots = None
+        if shots is None:
             progress(0.0, "detecting shots")
             shots = detect_shots(media_path)
             save_shots(shots, cache)
             progress(0.05, f"detected {len(shots)} shots")
 
-        stored = get_settings()
         policy = Policy(
             flag_male_shirtless=bool(options.get("flagMaleShirtless", stored.flagMaleShirtless)),
             flag_underwear=bool(options.get("flagUnderwear", stored.flagUnderwear)),
             flag_any_kissing=bool(options.get("flagAnyKissing", stored.flagAnyKissing)),
         )
         prompt = _observe_prompt()
+        guide_text = ""
+        claude_system = ""
+        meter = None
+        max_usd = 0.0
+        if use_claude:
+            from ..guide import load_guide
+
+            guide_text = load_guide(media_path)
+            claude_system = self._claude_system(prompt, guide_text)
+            max_usd = float(options.get("maxUsd", stored.claudeMaxUsdPerFilm) or 0)
 
         min_samples = int(options.get("minSamples", 2))
         plan = [
@@ -447,30 +603,52 @@ class VLMEngine(EngineAdapter):
         checkpoint = media_path.with_name(media_path.stem + ".vlm-progress.json")
         hits: dict[int, dict] = {}
         done: set[str] = set()
+        spent_before = 0.0
+        saved = None
         if checkpoint.exists() and not options.get("restart"):
-            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            try:
+                saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                progress(0.05, "checkpoint unreadable — starting the pass over")
+        if saved is not None:
             # Verdicts are only comparable within one model and prompt.
             # Resuming across a model change would silently blend a weak
             # model's judgements into a strong model's run.
             if saved.get("model") == model and saved.get("prompt") == _prompt_digest(prompt):
                 hits = {int(k): v for k, v in saved.get("hits", {}).items()}
                 done = set(saved.get("done", []))
+                spent_before = float(saved.get("costUsd", 0.0))
                 progress(0.05, f"resuming: {len(done)} samples already done")
             else:
                 progress(0.05, "model or prompt changed — discarding old progress")
 
+        if use_claude:
+            meter = cloud.CostMeter(start=spent_before)
+        set_cost = getattr(progress, "set_cost", None)
+
         def save_checkpoint() -> None:
-            checkpoint.write_text(
-                json.dumps(
-                    {
-                        "model": model,
-                        "prompt": _prompt_digest(prompt),
-                        "hits": hits,
-                        "done": sorted(done),
-                    }
-                ),
-                encoding="utf-8",
+            # Temp file + replace: a crash or dropped share mid-write must not
+            # leave a truncated checkpoint that fails to parse on resume (and
+            # so throws away hours of work).
+            payload = json.dumps(
+                {
+                    "model": model,
+                    "prompt": _prompt_digest(prompt),
+                    "hits": hits,
+                    "done": sorted(done),
+                    "costUsd": meter.usd if meter else 0.0,
+                }
             )
+            tmp = checkpoint.with_name(checkpoint.name + ".tmp")
+            try:
+                tmp.write_text(payload, encoding="utf-8")
+                os.replace(tmp, checkpoint)
+            except OSError as exc:
+                log_progress_error[0] = str(exc)  # surfaced; the pass goes on
+            if meter and set_cost:
+                set_cost(meter.usd)
+
+        log_progress_error: list[str] = [""]
 
         by_shot: dict[int, Shot] = {s.index: s for s in shots}
 
@@ -480,9 +658,17 @@ class VLMEngine(EngineAdapter):
             # Store the observations, not a verdict. Policy is applied below
             # and can be changed later without re-analyzing the film.
             observations = {k: bool(verdict.get(k)) for k in OBSERVATIONS}
-            category = classify(observations, policy)
+            if verdict.get("_refused"):
+                category = "needs_review"
+                verdict = {"description": "the model declined to judge this frame — look at it"}
+            else:
+                category = classify(observations, policy)
             if category is None:
                 return
+            note = str(verdict.get("guide_match") or "").strip()
+            description = str(verdict.get("description", ""))
+            if note:
+                description = f"{description} (guide: {note})"
             prev = hits.get(shot.index)
             # Describe a shot by its worst moment; on equal severity, keep the
             # EARLIEST frame. Ordering by timestamp, not arrival, makes the
@@ -498,8 +684,8 @@ class VLMEngine(EngineAdapter):
             if better:
                 hits[shot.index] = {
                     "category": category,
-                    "confidence": 1.0 if category != "suggestive" else 0.5,
-                    "description": verdict.get("description", ""),
+                    "confidence": 0.5 if category in ("suggestive", "needs_review") else 1.0,
+                    "description": description,
                     "observations": observations,
                     "at": when,
                 }
@@ -547,15 +733,27 @@ class VLMEngine(EngineAdapter):
                         except queuelib.Empty:
                             break
                         try:
-                            jpeg = self._grab(media_path, when)
+                            if host == CLAUDE_HOST:
+                                jpeg = self._grab(media_path, when, CLAUDE_FRAME_WIDTH)
+                            else:
+                                jpeg = self._grab(media_path, when)
                             if not jpeg:
                                 result_q.put(("grab_fail", shot, when, None))
                                 continue
-                            verdict = self._ask(
-                                host, model, jpeg, prompt, num_ctx, num_gpu
-                            )
+                            if host == CLAUDE_HOST:
+                                verdict = self._ask_claude(model, jpeg, claude_system, meter)
+                            else:
+                                verdict = self._ask(
+                                    host, model, jpeg, prompt, num_ctx, num_gpu
+                                )
                             fails = 0
                             result_q.put(("ok", shot, when, verdict))
+                        except cloud.CloudFatal as exc:
+                            # A bad key or empty balance fails identically on
+                            # every frame: stop the pass now with the reason.
+                            result_q.put(("fatal", host, None, exc))
+                            stop.set()
+                            break
                         except (urllib.error.URLError, TimeoutError, OSError) as exc:
                             fails += 1
                             if attempt + 1 < max_attempts:
@@ -594,12 +792,40 @@ class VLMEngine(EngineAdapter):
 
             resolved = 0
             dead = 0
+            gave_up = 0
+            fatal: Exception | None = None
+            over_budget = False
             last_exc: Exception | None = None
+            started = time.monotonic()
+            last_tick = 0.0
+
+            def tick(completed: int) -> None:
+                """Live progress: count, flags, and for Claude, spend + ETA."""
+                rate_done = completed - already
+                elapsed = time.monotonic() - started
+                parts = [f"{completed}/{len(plan)} frames", f"{len(hits)} shots flagged"]
+                if meter is not None:
+                    parts.append(f"${meter.usd:.2f} spent")
+                if rate_done >= 10 and elapsed > 0:
+                    left = (len(plan) - completed) * elapsed / rate_done
+                    parts.append(f"~{_fmt_eta(left)} left")
+                progress(0.05 + 0.93 * completed / len(plan), " · ".join(parts))
+
             try:
                 while resolved < len(pending):
-                    kind, a, b, extra = result_q.get()
+                    try:
+                        # Wake periodically even if every worker is stuck
+                        # (a wedged read on a dropped share), so a cancel or
+                        # schedule pause still takes effect via progress().
+                        kind, a, b, extra = result_q.get(timeout=20)
+                    except queuelib.Empty:
+                        progress(None, None)
+                        continue
                     if kind == "drained":
                         break  # every worker exited; if under target, all died
+                    if kind == "fatal":
+                        fatal = extra
+                        break
                     if kind == "host_dead":
                         dead += 1
                         last_exc = extra
@@ -613,22 +839,35 @@ class VLMEngine(EngineAdapter):
                     if kind == "ok":
                         fold(a, b, extra)
                     elif kind == "give_up":
+                        gave_up += 1
                         last_exc = extra  # left un-done; a resume retries it
                     # "grab_fail": frame unreadable — skip, as the serial path did
                     completed = already + resolved
                     if completed % 25 == 0 or completed == len(plan):
                         save_checkpoint()
-                        progress(
-                            0.05 + 0.93 * completed / len(plan),
-                            f"{completed}/{len(plan)} samples, "
-                            f"{len(hits)} shots flagged",
-                        )
+                    now = time.monotonic()
+                    # Tick on time, not count: a fast cloud pass would
+                    # otherwise hammer the job DB, a slow local one go quiet.
+                    if now - last_tick >= 1.0 or completed == len(plan):
+                        last_tick = now
+                        tick(completed)
+                    if meter is not None and max_usd > 0 and meter.usd >= max_usd:
+                        over_budget = True
+                        break
             finally:
                 stop.set()
                 for t in threads:
                     t.join(timeout=5)
                 save_checkpoint()
 
+            if fatal is not None:
+                raise RuntimeError(f"stopped: {fatal} (progress saved)")
+            if over_budget:
+                raise RuntimeError(
+                    f"stopped at the ${max_usd:.2f} per-film Claude limit "
+                    f"(${meter.usd:.2f} spent, progress saved) — raise the "
+                    "limit on the Advanced tab and re-queue to finish"
+                )
             if resolved < len(pending):
                 # Every worker exited before the queue drained: no host is
                 # answering. The checkpoint holds all progress, so a rerun
@@ -636,6 +875,14 @@ class VLMEngine(EngineAdapter):
                 raise RuntimeError(
                     f"all {len(hosts)} vision host(s) unresponsive; progress "
                     f"saved — rerun to resume: {last_exc}"
+                )
+            if gave_up > max(3, MAX_GIVE_UP_SHARE * len(pending)):
+                # Finishing here would publish a "clean" result for a film
+                # that was only partly looked at.
+                raise RuntimeError(
+                    f"{gave_up} of {len(pending)} frames could not be judged "
+                    f"(last error: {last_exc}); progress saved — rerun to "
+                    "retry just those frames"
                 )
 
         groups = self._group_into_scenes(
@@ -672,7 +919,12 @@ class VLMEngine(EngineAdapter):
                     engineRef=",".join(str(i) for i in indices),
                 )
             )
-        progress(1.0, f"{len(hits)} shot(s) flagged in {len(segments)} scene(s)")
+        if log_progress_error[0]:
+            progress(None, f"warning: checkpoint not saved ({log_progress_error[0]})")
+        if meter is not None and set_cost:
+            set_cost(meter.usd)
+        spent = f" · ${meter.usd:.2f}" if meter is not None else ""
+        progress(1.0, f"{len(hits)} shot(s) flagged in {len(segments)} scene(s){spent}")
         return Timeline(mediaFingerprint=fingerprint, segments=segments), cache
 
     @staticmethod

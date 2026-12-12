@@ -87,6 +87,16 @@ def media_roots() -> list[Path]:
     return usable
 
 
+def unreachable_roots() -> list[str]:
+    """Configured media folders the worker can't see right now. The usual
+    cause is a background task with no network credentials (S4U) pointed at
+    a NAS. Surfaced on the review page rather than shown as an empty
+    library."""
+    configured = [p for p in _configured_media_roots().split(os.pathsep) if p.strip()]
+    usable = {str(r) for r in media_roots()}
+    return [p for p in configured if str(Path(p)) not in usable]
+
+
 def browse_dir(path: str = "") -> dict:
     """List subdirectories of ``path``, for the plugin's media-roots folder
     picker on the Settings tab.
@@ -176,46 +186,148 @@ _index_built_at = 0.0
 _index_roots_sig: Optional[str] = None
 
 
+#: Sidecar file name (lower-case) -> (mtime, size), straight from the
+#: directory listing. On Windows os.scandir gets these with no extra round
+#: trip, so the film summaries below can be trusted across restarts — and
+#: re-read the moment a sidecar actually changes — without a per-film stat.
+_sidecar_stats: dict[str, tuple[float, int]] = {}
+_refresh_running = threading.Event()
+#: Directories scanned at once. The walk is network latency, not CPU: one
+#: folder at a time made a 3,000-file share take ~85s over SMB.
+_WALK_THREADS = 16
+
+
+def _scan_dir(path: str) -> tuple[list[tuple[str, Path, Optional[tuple[float, int]]]], list[str]]:
+    """One directory level: (files, subdirectories). Never raises."""
+    files: list[tuple[str, Path, Optional[tuple[float, int]]]] = []
+    dirs: list[str] = []
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        dirs.append(entry.path)
+                        continue
+                    low = entry.name.lower()
+                    stat = None
+                    if low.endswith(".cleanmedia.json"):
+                        st = entry.stat()  # free on Windows: from the listing
+                        stat = (st.st_mtime, st.st_size)
+                    files.append((low, Path(entry.path), stat))
+                except OSError:
+                    continue
+    except OSError:
+        pass  # a share that drops mid-walk must not 500 the request
+    return files, sorted(dirs)
+
+
 def _build_media_index() -> tuple[dict[str, Path], set[str]]:
     """Walk the media roots once, recording both the filename→path map (for
     resolving Jellyfin paths) and the set of sidecar filenames present (so the
     review grid can tell analyzed from not without a per-film stat).
 
-    Uses os.walk, not Path.rglob + is_file(): rglob stats every entry, which is
-    a NAS round trip per file and makes a large share take minutes. os.walk
-    classifies entries from the directory listing with no extra stat.
+    Breadth-first, a whole directory level at a time across a thread pool,
+    with os.scandir (entries classified from the listing, no per-file stat).
     """
+    import concurrent.futures as cf
+
     index: dict[str, Path] = {}
     sidecars: set[str] = set()
-    for root in media_roots():
-        try:
-            for dirpath, _dirnames, filenames in os.walk(root):
-                base = Path(dirpath)
-                for name in filenames:
-                    low = name.lower()
+    stats: dict[str, tuple[float, int]] = {}
+    frontier = [str(r) for r in media_roots()]
+    with cf.ThreadPoolExecutor(max_workers=_WALK_THREADS, thread_name_prefix="index-walk") as pool:
+        while frontier:
+            nxt: list[str] = []
+            # map() keeps frontier order, so "first match wins" stays
+            # deterministic: shallower folders, then alphabetical.
+            for files, dirs in pool.map(_scan_dir, frontier):
+                for low, path, stat in files:
                     if low.endswith(".cleanmedia.json"):
                         sidecars.add(low)
+                        if stat:
+                            stats[low] = stat
                     else:
-                        index.setdefault(low, base / name)  # first match wins
-        except OSError:
-            continue  # a share that drops mid-walk must not 500 the request
+                        index.setdefault(low, path)
+                nxt.extend(dirs)
+            frontier = nxt
+    _sidecar_stats.clear()
+    _sidecar_stats.update(stats)
     return index, sidecars
 
 
+#: How soon to look again when a media folder was unreachable at the walk —
+#: a NAS waking up, a share mounting late — instead of serving an empty or
+#: partial library for the full TTL.
+_UNREACHABLE_RETRY_S = 60.0
+
+
+def _built_stamp() -> float:
+    """The index's build time, back-dated so a walk that couldn't see every
+    configured root is refreshed within a minute rather than in 30."""
+    now = time.monotonic()
+    if unreachable_roots():
+        return now - _INDEX_TTL_S + _UNREACHABLE_RETRY_S
+    return now
+
+
+def _refresh_in_background() -> None:
+    """Rebuild the index off the request path (stale-while-revalidate)."""
+    if _refresh_running.is_set():
+        return
+    _refresh_running.set()
+
+    def run() -> None:
+        global _index_cache, _sidecar_cache, _index_built_at, _index_roots_sig
+        try:
+            sig = _configured_media_roots()
+            index, sidecars = _build_media_index()
+            with _index_lock:
+                _index_cache, _sidecar_cache = index, sidecars
+                _index_built_at = _built_stamp()
+                _index_roots_sig = sig
+            warm_summaries()
+        except Exception:  # noqa: BLE001 — keep serving the old index
+            logger.exception("background media index refresh failed")
+        finally:
+            _refresh_running.clear()
+
+    threading.Thread(target=run, name="media-index-refresh", daemon=True).start()
+
+
 def _ensure_index(refresh: bool = False) -> tuple[dict[str, Path], set[str]]:
+    """The cached index. Never makes a request wait on an *age* refresh: a
+    stale index is served as-is while a fresh walk runs in the background.
+    Only the first build, a change of media roots, or an explicit refresh
+    (``/api/reindex``) walks the share on the caller's thread."""
     global _index_cache, _sidecar_cache, _index_built_at, _index_roots_sig
     with _index_lock:
         sig = _configured_media_roots()
-        stale = (
-            _index_cache is None
-            or sig != _index_roots_sig
-            or (time.monotonic() - _index_built_at) > _INDEX_TTL_S
-        )
-        if refresh or stale:
+        must_build = refresh or _index_cache is None or sig != _index_roots_sig
+        if must_build:
             _index_cache, _sidecar_cache = _build_media_index()
-            _index_built_at = time.monotonic()
+            _index_built_at = _built_stamp()
             _index_roots_sig = sig
+        elif (time.monotonic() - _index_built_at) > _INDEX_TTL_S:
+            _refresh_in_background()
         return _index_cache, _sidecar_cache
+
+
+def note_sidecar_written(media: Path) -> None:
+    """A sidecar was just written: make the grid see it now, not after the
+    next walk (a freshly analyzed film used to read "not analyzed" for up
+    to the index TTL)."""
+    path = sidecar_for(media)
+    low = path.name.lower()
+    try:
+        st = path.stat()
+        stat = (st.st_mtime, st.st_size)
+    except OSError:
+        stat = None
+    with _index_lock:
+        if _sidecar_cache is not None:
+            _sidecar_cache.add(low)
+    if stat:
+        _sidecar_stats[low] = stat
 
 
 def _media_index(refresh: bool = False) -> dict[str, Path]:
@@ -234,8 +346,9 @@ def sidecar_exists(media: Path) -> bool:
 def warm_media_index() -> None:
     """Build the media index now, so the first review-grid load doesn't wait on
     a cold walk of a large (often NAS/SMB) media root. Safe to call from a
-    background thread at startup."""
+    background thread at startup. Also warms the per-film summaries."""
     _ensure_index(refresh=True)
+    warm_summaries()
 
 
 def resolve_media(path: str) -> Optional[Path]:
@@ -285,6 +398,27 @@ def review_target(media: Path) -> Path:
     return source
 
 
+#: Serialises every read-modify-write of a sidecar: review edits (FastAPI's
+#: thread pool runs them concurrently), a finished job merging its findings,
+#: and the verify pass annotating them. Without it, two writers that both
+#: loaded before either saved silently drop the first one's change — an
+#: approval lost to a whisper job finishing at the same moment. Reentrant so a
+#: locked helper can call another. One lock for all films: the writes are
+#: small and rare, and it also covers create_segment's redirect to the source.
+SIDECAR_LOCK = threading.RLock()
+
+
+def _locked(fn):
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with SIDECAR_LOCK:
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
 def load_timeline(media: Path) -> Optional[Timeline]:
     path = sidecar_for(media)
     if not path.is_file():
@@ -309,12 +443,23 @@ def save_timeline(media: Path, timeline: Timeline) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(json.dumps(timeline.model_dump(), indent=2))
-        os.replace(tmp_name, path)
+        # On Windows/SMB a rename over a file another thread is reading (the
+        # status fan-out reads sidecars constantly) briefly fails with a
+        # sharing violation. Retry rather than drop a review decision.
+        for attempt in range(8):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
     except BaseException:
         with contextlib.suppress(OSError):
             os.remove(tmp_name)
         raise
     _invalidate_summary(media)  # its review counts changed
+    note_sidecar_written(media)
 
 
 # ---------- library view (the top-left video switcher) ----------
@@ -325,12 +470,53 @@ VIDEO_EXTS = {
     ".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".webm", ".wmv", ".mpg", ".mpeg",
 }
 
-# Per-film review summary {count, undecided}, cached in memory and dropped on any
-# write to that film's sidecar (save_timeline). Reading a small sidecar is cheap;
-# caching spares the (often NAS) share on every library refresh, without the
-# per-file stat that made the old status path slow.
+# Per-film review summary {count, undecided}. Reading one sidecar over SMB is
+# ~0.4s, and the work-list needs ~all of them (124 films = ~55s one by one), so:
+# cached by the sidecar's (mtime, size) from the directory walk — valid across
+# restarts (persisted to DATA_DIR) and re-read the moment the file changes —
+# and read in parallel when they do need reading.
 _summary_cache: dict[str, dict] = {}
 _summary_lock = threading.Lock()
+_SUMMARY_FILE = "review-summaries.json"
+_summaries_loaded = False
+_summaries_dirty = False
+
+
+def _summary_store() -> Path:
+    from .store import DATA_DIR
+
+    return DATA_DIR / _SUMMARY_FILE
+
+
+def _load_summaries() -> None:
+    global _summaries_loaded
+    with _summary_lock:
+        if _summaries_loaded:
+            return
+        _summaries_loaded = True
+        try:
+            data = json.loads(_summary_store().read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                _summary_cache.update(data)
+        except (OSError, ValueError):
+            pass
+
+
+def _save_summaries() -> None:
+    global _summaries_dirty
+    with _summary_lock:
+        if not _summaries_dirty:
+            return
+        _summaries_dirty = False
+        snapshot = dict(_summary_cache)
+    try:
+        path = _summary_store()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(snapshot), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass  # a cache; the next save tries again
 
 
 def _invalidate_summary(media: Path) -> None:
@@ -338,12 +524,48 @@ def _invalidate_summary(media: Path) -> None:
         _summary_cache.pop(str(media), None)
 
 
-def _film_summary(media: Path) -> dict:
-    key = str(media)
+def _sidecar_sig(media: Path) -> Optional[list]:
+    stat = _sidecar_stats.get(sidecar_for(media).name.lower())
+    return [stat[0], stat[1]] if stat else None
+
+
+def warm_summaries(paths: Optional[list[Path]] = None) -> None:
+    """Fill the summary cache for these films (default: every analyzed film),
+    reading only sidecars that are new or changed, many at once."""
+    import concurrent.futures as cf
+
+    _load_summaries()
+    if paths is None:
+        index, sidecars = _index_cache or {}, _sidecar_cache or set()
+        paths = [
+            p for p in index.values()
+            if p.suffix.lower() in VIDEO_EXTS and sidecar_for(p).name.lower() in sidecars
+        ]
+    todo = [p for p in paths if not _summary_fresh(p)]
+    if todo:
+        with cf.ThreadPoolExecutor(max_workers=16, thread_name_prefix="summaries") as pool:
+            list(pool.map(_film_summary, todo))
+    _save_summaries()
+
+
+def _summary_fresh(media: Path) -> bool:
     with _summary_lock:
-        cached = _summary_cache.get(key)
-    if cached is not None:
-        return cached
+        cached = _summary_cache.get(str(media))
+    if cached is None:
+        return False
+    sig = _sidecar_sig(media)
+    # No stat known (sidecar written since the walk): trust the cache only if
+    # it was itself filled after that write (invalidation drops it otherwise).
+    return sig is None or cached.get("sig") == sig
+
+
+def _film_summary(media: Path) -> dict:
+    global _summaries_dirty
+    _load_summaries()
+    key = str(media)
+    if _summary_fresh(media):
+        with _summary_lock:
+            return _summary_cache[key]
     # A single malformed sidecar (hand-edited, or a write cut short) must not
     # 500 the whole library listing — every other film is still reviewable.
     # Surface it as its own status instead of hiding or crashing on it.
@@ -360,8 +582,10 @@ def _film_summary(media: Path) -> dict:
                 "count": len(tl.segments),
                 "undecided": sum(1 for s in tl.segments if s.approved is None),
             }
+    summ["sig"] = _sidecar_sig(media)
     with _summary_lock:
         _summary_cache[key] = summ
+        _summaries_dirty = True
     return summ
 
 
@@ -409,6 +633,10 @@ def library_view(query: str = "", limit: int = 50, offset: int = 0) -> dict:
     """
     index, sidecars = _ensure_index()
     q = query.strip().lower()
+    if not q:
+        # The work-list shows every analyzed film: fetch any summaries not
+        # yet cached in parallel, rather than one NAS read per row below.
+        warm_summaries()
     items: list[dict] = []
     for name, path in index.items():
         if path.suffix.lower() not in VIDEO_EXTS:
@@ -434,7 +662,11 @@ def library_view(query: str = "", limit: int = 50, offset: int = 0) -> dict:
         items.sort(key=lambda it: (
             _STATUS_ORDER[it["status"]], -it["undecidedCount"], it["name"].lower(),
         ))
-    return {"total": len(items), "items": items[offset : offset + limit]}
+    return {
+        "total": len(items),
+        "items": items[offset : offset + limit],
+        "unreachableRoots": unreachable_roots(),
+    }
 
 
 def next_segment_id(segments: list[Segment], floor: int = 0) -> int:
@@ -453,6 +685,7 @@ def set_approval(media: Path, segment_id: int, approved: Optional[bool]) -> bool
     return update_segment(media, segment_id, approved=approved) is not None
 
 
+@_locked
 def set_approvals(
     media: Path, segment_ids: list[int], approved: Optional[bool]
 ) -> int:
@@ -479,6 +712,7 @@ def set_approvals(
     return changed
 
 
+@_locked
 def update_segment(
     media: Path,
     segment_id: int,
@@ -521,6 +755,7 @@ def update_segment(
     return None
 
 
+@_locked
 def delete_segment(media: Path, segment_id: int) -> bool:
     """Remove a finding. Survivors keep their ids."""
     timeline = load_timeline(media)
@@ -637,6 +872,7 @@ def _redirect_to_source(
     )
 
 
+@_locked
 def create_segment(
     media: Path,
     start_ms: int,
@@ -707,6 +943,7 @@ _MERGE_SEVERITY = {
 }
 
 
+@_locked
 def merge_into_one(
     media: Path,
     ids: list[int],
@@ -758,6 +995,11 @@ def merge_into_one(
     return merged
 
 
+#: How far apart two detections of the same thing may start and still be
+#: treated as one when carrying a decision across a re-run.
+_SPAN_MATCH_MS = 1_500
+
+
 def merge_segments(
     prior: list[Segment],
     fresh: list[Segment],
@@ -785,6 +1027,29 @@ def merge_segments(
         if s.engineRef is not None and s.approved is not None
     }
 
+    # Word findings (whisper/subtitles) carry no engineRef, and a visual
+    # scene's ref changes whenever grouping shifts by a shot — so also match a
+    # re-detected finding to a decided one of the same engine and category
+    # at (nearly) the same moment. Without this, forcing a re-run wiped every
+    # profanity decision in the film.
+    decided = [
+        s for s in prior
+        if s.engine in replacing and s.engine != MANUAL_ENGINE and s.approved is not None
+    ]
+    claimed: set[int] = set()
+
+    def by_span(seg: Segment) -> Optional[Segment]:
+        best, best_gap = None, None
+        for old in decided:
+            if old.id in claimed or old.engine != seg.engine or old.category != seg.category:
+                continue
+            overlap = min(old.endMs, seg.endMs) - max(old.startMs, seg.startMs)
+            gap = abs(old.startMs - seg.startMs)
+            if overlap > 0 or gap <= _SPAN_MATCH_MS:
+                if best_gap is None or gap < best_gap:
+                    best, best_gap = old, gap
+        return best
+
     next_id = next_segment_id(kept, floor)
     # Copy: callers hold these objects (the job's own timeline), and
     # reassigning their ids underneath them would be a nasty surprise.
@@ -792,6 +1057,14 @@ def merge_segments(
         prior_decision = decisions.get((segment.engine, segment.engineRef, segment.category))
         if prior_decision is not None:
             segment.approved = prior_decision
+        else:
+            old = by_span(segment)
+            if old is not None:
+                claimed.add(old.id)
+                segment.approved = old.approved
+                segment.recommendedAction = old.recommendedAction
+                if old.verification and old.startMs == segment.startMs:
+                    segment.verification = old.verification
         segment.id = next_id
         next_id += 1
         kept.append(segment)
@@ -1299,7 +1572,7 @@ PAGE = r"""<!doctype html>
   /* one colour + one glyph per category, severity-ranked (mirrors _MERGE_SEVERITY) */
   --c-nudity:#ff5c8a; --c-sexual_activity:#ff6b6b; --c-intense_kissing:#ff9f45;
   --c-suggestive:#e0b341; --c-violence:#a78bfa; --c-gore:#e5484d; --c-profanity:#4aa3ff;
-  --c-manual:#8b98a5;
+  --c-manual:#8b98a5; --c-needs_review:#9aa5b1;
   font-family:system-ui,-apple-system,Segoe UI,sans-serif;
 }
 *{box-sizing:border-box}
@@ -1594,6 +1867,34 @@ kbd{font-family:ui-monospace,monospace}
      +/- buttons) widens the region and makes the handle easier to land on too. */
   #D .region .redge{width:22px}
 }
+
+/* ---------- Claude bar (scan, double-check, guide, live progress) ---------- */
+.ai{margin-top:10px;border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:8px 10px;font-size:13px}
+.ai-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.ai-title{font-weight:600;margin-right:4px}
+.ai button{padding:6px 10px;font-size:13px}
+.ai button.go{background:#1f3b63;color:#cfe3ff}
+.ai button.go:hover{background:#27497a}
+.ai button[disabled]{opacity:.45;cursor:not-allowed}
+.ai-meta{color:var(--dim);margin-left:auto}
+.ai-warn{color:#f0b429}
+.ai-err{color:#ff8b8b;margin-top:6px}
+.ai-job{display:grid;grid-template-columns:150px 1fr auto;gap:10px;align-items:center;margin-top:8px}
+.ai-job .lbl{color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ai-job .bar{height:8px;border-radius:5px;background:var(--panel2);overflow:hidden;position:relative}
+.ai-job .bar i{position:absolute;inset:0 auto 0 0;background:linear-gradient(90deg,#3b82f6,#7c5cff);transition:width .8s ease}
+.ai-job .bar.wait i{width:100%!important;opacity:.25;animation:aipulse 1.4s ease-in-out infinite}
+@keyframes aipulse{50%{opacity:.6}}
+.ai-job .st{grid-column:1/-1;color:var(--dim);font-variant-numeric:tabular-nums;margin-top:-4px}
+.ai-guide{margin-top:8px}
+.ai-guide textarea{width:100%;min-height:110px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit}
+.ai-guide .links{display:flex;flex-wrap:wrap;gap:10px;margin:6px 0;color:var(--dim)}
+.ai-guide .links a{color:#8ab4ff}
+.vb{font-size:11px;padding:1px 6px;border-radius:999px;margin-left:6px;white-space:nowrap}
+.vb.vok{background:#12361f;color:#7ee2a0}
+.vb.vno{background:#3d1517;color:#ff9b9b}
+.vb.vmaybe{background:#3a3112;color:#f0d27a}
+.vnote{font-size:12px;color:var(--dim);margin-top:2px}
 </style>
 
 <section id="D">
@@ -1622,6 +1923,7 @@ kbd{font-family:ui-monospace,monospace}
       <div class="progbar" id="D-progbar"></div>
       <div class="progstats" id="D-progstats"></div>
     </div>
+    <div class="ai" id="D-ai"><div class="ai-row"><span class="ai-title">✨ Claude</span><span class="ai-meta">loading…</span></div></div>
   </div>
   <div class="filmtl">
     <div class="ftrack" id="D-ftrack"><div class="fbox" id="D-fbox" title="What the editor below is showing — drag to pan, zoom the editor to resize"></div><div class="fph" id="D-fph"></div></div>
@@ -1712,13 +2014,13 @@ let SEGS = __SEGS_JSON__;
 const CAT = {
   nudity:{g:'●',sev:5}, sexual_activity:{g:'●',sev:4}, intense_kissing:{g:'♥',sev:4},
   suggestive:{g:'◐',sev:2}, violence:{g:'⚔',sev:3}, gore:{g:'✦',sev:5},
-  profanity:{g:'“”',sev:1}, manual:{g:'✎',sev:0},
+  profanity:{g:'“”',sev:1}, manual:{g:'✎',sev:0}, needs_review:{g:'?',sev:1},
 };
 const CATEGORIES=['profanity','suggestive','intense_kissing','sexual_activity','nudity','violence','gore','manual'];
-const VISUAL_CATS=['nudity','sexual_activity','intense_kissing','suggestive','violence','gore'];
+const VISUAL_CATS=['nudity','sexual_activity','intense_kissing','suggestive','violence','gore','needs_review'];
 function isVisual(s){return s.engine==='vlm'||s.engine==='pureframe'||VISUAL_CATS.includes(s.category);}
 const catColor = c => getComputedStyle(document.documentElement).getPropertyValue('--c-'+c).trim() || '#8b98a5';
-const TENTATIVE=['suggestive'];
+const TENTATIVE=['suggestive','needs_review'];
 
 // action → region look (skip works live; mute/voice/blur are render-only)
 const C_ACT={
@@ -1922,10 +2224,10 @@ function D_list(){
       <div class="r1">
         ${D.merge?`<div class="mpick ${D.picks.has(s.id)?'on':''}" data-pick="${s.id}">✓</div>`:''}
         <span class="cglyph" style="color:${catColor(s.category)}">${CAT[s.category]?.g||'●'}</span>
-        <span class="cname">${w?`“${esc(w)}”`:esc(s.category.replace(/_/g,' '))}</span>
+        <span class="cname">${w?`“${esc(w)}”`:esc(s.category.replace(/_/g,' '))}</span>${vbadge(s)}
         <span class="rtime">${fmtShort(s.startMs)}</span>
       </div>
-      <div class="rdesc">${friendly(s)}</div>
+      <div class="rdesc">${friendly(s)}</div>${s.verification&&s.verification.note?`<div class="vnote">${esc(vmodel(s.verification.model))}: ${esc(s.verification.note)}${s.verification.category?` (looks like ${esc(String(s.verification.category).replace(/_/g,' '))})`:''}</div>`:''}
       <div class="r3">
         <button class="qd cut ${st==='cut'?'on':''}" data-qd="cut" data-id="${s.id}">✂ Cut out</button>
         <button class="qd leave ${st==='leave'?'on':''}" data-qd="leave" data-id="${s.id}">👁 Leave in</button>
@@ -2070,6 +2372,7 @@ function D_editor(){
         <label style="margin-left:6px">Action</label><select id="D-act">${acts}</select>
         ${s.recommendedAction!=='skip'?'<span class="ro">render-only</span>':''}</div>
       <label>Description</label><div class="val"><textarea id="D-desc">${esc(s.reasoning||'')}</textarea></div>
+      ${s.verification?`<label>Second opinion</label><div class="val">${vbadge(s)} <span class="vnote">${esc(vmodel(s.verification.model))}${s.verification.note?': '+esc(s.verification.note):''}</span></div>`:''}
     </div>
     <div class="eddecide">
       <button class="big cut ${st==='cut'?'on':''}" id="D-cut">✂ Cut it out <kbd>C</kbd></button>
@@ -2848,6 +3151,117 @@ function D_init(){
 
 D_init();
 D_render();
+
+// ---------- Claude bar ----------
+// The Claude passes are opt-in and paid, so every button shows its estimated
+// price before it's pressed, and the bar polls fast (~1s) while a job runs so
+// progress, spend and the checker's verdicts appear live.
+function vmodel(m){return ({'claude-haiku-5-5':'Haiku 5.5','claude-sonnet-5-5':'Sonnet 5.5','claude-opus-5-5':'Opus 5.5'})[m]||m||'checker';}
+function attr(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function vbadge(s){const v=s&&s.verification;if(!v)return '';
+  const m={confirmed:['✓','vok'],rejected:['✗','vno'],unsure:['?','vmaybe']}[v.verdict]||['?','vmaybe'];
+  return `<span class="vb ${m[1]}" title="${attr(vmodel(v.model)+': '+v.verdict+(v.note?' — '+v.note:''))}">${m[0]} ${esc(v.verdict)}</span>`;}
+const AI={d:null,guide:null,guideOpen:false,timer:null,active:new Set(),tick:0,busy:false};
+const aiMoney=v=>v>0&&v<0.001?(v*100).toFixed(3)+'¢':'$'+(v>0&&v<0.1?v.toFixed(3):(v||0).toFixed(2));
+const aiQ=u=>`${u}${u.includes('?')?'&':'?'}path=${encodeURIComponent(MEDIA)}`;
+const aiLive=j=>j.status==='queued'||j.status==='running';
+async function AI_load(){
+  try{const r=await fetch(aiQ('/api/cloud'));if(r.ok)AI.d=await r.json();}catch(e){}
+  const jobs=(AI.d&&AI.d.jobs)||[];
+  // A job that just finished (or a check writing verdicts as it goes) means
+  // the findings changed: pull them in so the list updates live.
+  const nowActive=new Set(jobs.filter(aiLive).map(j=>j.id));
+  const finished=[...AI.active].some(id=>!nowActive.has(id));
+  const checking=jobs.some(j=>j.engine==='verify'&&j.status==='running');
+  AI.active=nowActive;AI.tick++;
+  if(finished||(checking&&AI.tick%2===0)){try{await refetch();D_render();}catch(e){}}
+  AI_draw();
+  clearTimeout(AI.timer);AI.timer=setTimeout(AI_load,nowActive.size?1000:15000);
+}
+function AI_draw(){
+  const box=document.getElementById('D-ai');if(!box||!AI.d)return;
+  // Don't rebuild under the cursor while the admin is typing guide notes.
+  if(AI.guideOpen&&document.activeElement&&document.activeElement.id==='ai-guide-text'){AI_drawJobsOnly();return;}
+  const d=AI.d,e=d.estimate,jobs=d.jobs||[];
+  const live=jobs.filter(aiLive);
+  const scanLive=live.some(j=>j.engine==='vlm'), checkLive=live.some(j=>j.engine==='verify'), sweepLive=live.some(j=>j.engine==='dialogue');
+  const lastScan=jobs.find(j=>j.engine==='vlm');
+  const toCheck=e.verifyScenes+e.verifyWords;
+  const noKey=!d.configured;
+  const conf=SEGS.filter(s=>s.approved==null&&s.verification&&s.verification.verdict==='confirmed');
+  const rej=SEGS.filter(s=>s.approved==null&&s.verification&&s.verification.verdict==='rejected');
+  const framesTip=`${e.frames.toLocaleString()} frames${e.framesExact?'':' (estimated from the runtime)'} at about ${aiMoney(e.visionPerFrame)} each`;
+  let h=`<div class="ai-row"><span class="ai-title">✨ Claude</span>
+    <button class="go" id="ai-scan" ${noKey||scanLive?'disabled':''} title="${attr(framesTip)}">${scanLive?'Scanning frames…':(lastScan&&lastScan.status==='completed'?'Re-scan frames':'Scan frames')} · ${esc(vmodel(e.visionModel))} · ~${aiMoney(e.visionUsd)}</button>
+    <button class="go" id="ai-check" ${noKey||checkLive||!toCheck?'disabled':''} title="Sends only undecided findings that haven't been checked yet: each scene as 3 frames, each word with its dialogue">${checkLive?'Checking…':`Double-check ${e.verifyScenes} scene${e.verifyScenes===1?'':'s'} + ${e.verifyWords} word${e.verifyWords===1?'':'s'}`} · ${esc(vmodel(e.verifyModel))} · ~${aiMoney(e.verifyUsd)}</button>
+    <button class="go" id="ai-sweep" ${noKey||sweepLive||!e.dialogueReady?'disabled':''} title="${attr(e.dialogueReady?'Reads all the dialogue (subtitles + speech transcript) for swear words the word list missed, and adds them as new findings':'Run a profanity pass first, so there is a transcript to read')}">${sweepLive?'Reading dialogue…':'Find missed words'} · ${esc(vmodel(e.verifyModel))} · ~${aiMoney(e.dialogueUsd)}</button>
+    ${conf.length?`<button id="ai-cutconf" title="Mark every undecided finding the checker confirmed as Cut out">✂ Cut ${conf.length} confirmed</button>`:''}
+    ${rej.length?`<button id="ai-leaverej" title="Mark every undecided finding the checker rejected as Leave in">👁 Leave ${rej.length} rejected</button>`:''}
+    <button id="ai-guide-t" title="What a parents' guide says is in this film — given to Claude as background">📋 Guide notes${AI.guide&&AI.guide.text?' ✓':''}</button>
+    <span class="ai-meta">spent on this film: <b>${aiMoney(d.spentUsd)}</b> · cap ${aiMoney(d.maxUsdPerFilm)}</span></div>`;
+  if(noKey)h+=`<div class="ai-warn" style="margin-top:6px">No Claude API key yet — add one on the plugin's Advanced tab (Claude section). Nothing is sent until you press a button here.</div>`;
+  h+=`<div id="ai-jobs">${AI_jobsHtml(jobs)}</div>`;
+  if(AI.guideOpen){const g=AI.guide||{text:'',links:{},maxChars:6000};
+    h+=`<div class="ai-guide"><div class="links">Look it up (their terms don't allow automatic fetching, so paste what matters):
+      ${Object.entries(g.links||{}).map(([k,u])=>`<a href="${attr(u)}" target="_blank" rel="noopener noreferrer">${esc(k)} ↗</a>`).join('')}</div>
+      <textarea id="ai-guide-text" maxlength="${g.maxChars}" placeholder="e.g. Sex & nudity: a couple kiss passionately in a bedroom (about 1h10m); a man is shirtless while swimming. Profanity: about 10 mild words.">${esc(g.text||'')}</textarea>
+      <div class="ai-row" style="margin-top:6px"><button class="go" id="ai-guide-save">Save notes</button><span class="vnote" id="ai-guide-msg">Used as whole-film background, never as proof about a single frame.</span></div></div>`;}
+  box.innerHTML=h;
+  AI_wireJobs();
+  const on=(id,fn)=>{const b=document.getElementById(id);if(b)b.onclick=fn;};
+  on('ai-scan',()=>{
+    if(!confirm(`Send about ${e.frames.toLocaleString()} frames of this film to Claude (${vmodel(e.visionModel)})?\n\nEstimated cost: ${aiMoney(e.visionUsd)}. It stops on its own at ${aiMoney(d.maxUsdPerFilm)}.\nFrames leave this machine for Anthropic's API.`))return;
+    AI_submit({engine:'vlm',options:{backend:'claude'},force:!!(lastScan&&lastScan.status==='completed')});});
+  on('ai-check',()=>{
+    if(!confirm(`Ask ${vmodel(e.verifyModel)} to double-check ${e.verifyScenes} scene(s) and ${e.verifyWords} word(s)?\n\nEstimated cost: ${aiMoney(e.verifyUsd)}. It only adds a verdict to each finding; you still decide.`))return;
+    AI_submit({engine:'verify',options:{}});});
+  on('ai-sweep',()=>{
+    if(!confirm(`Ask ${vmodel(e.verifyModel)} to read all of this film's dialogue for words the word list missed?\n\nEstimated cost: ${aiMoney(e.dialogueUsd)}. New words are added as undecided findings for you to review.`))return;
+    AI_submit({engine:'dialogue',options:{}});});
+  on('ai-cutconf',()=>AI_bulk(conf.map(s=>s.id),true,`Mark ${conf.length} confirmed finding(s) as Cut out?`));
+  on('ai-leaverej',()=>AI_bulk(rej.map(s=>s.id),false,`Mark ${rej.length} rejected finding(s) as Leave in?`));
+  on('ai-guide-t',async()=>{AI.guideOpen=!AI.guideOpen;if(AI.guideOpen&&!AI.guide){try{AI.guide=await (await fetch(aiQ('/api/guide'))).json();}catch(e){AI.guide={text:'',links:{}};}}AI_draw();});
+  on('ai-guide-save',async()=>{const t=document.getElementById('ai-guide-text').value,m=document.getElementById('ai-guide-msg');
+    m.textContent='Saving…';
+    try{const r=await fetch(aiQ('/api/guide'),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:t})});
+      if(!r.ok)throw 0;AI.guide.text=(await r.json()).text;document.activeElement&&document.activeElement.blur();AI_load();}
+    catch(e){m.textContent='Save failed — is the worker reachable?';}});
+}
+function AI_jobsHtml(jobs){
+  let h='';
+  jobs.filter(aiLive).forEach(j=>{const pct=Math.round((j.progress||0)*100),waiting=j.status==='queued';
+    h+=`<div class="ai-job"><span class="lbl">${AI_label(j)} ${waiting?'· queued':pct+'%'}</span>
+      <div class="bar ${waiting?'wait':''}"><i style="width:${pct}%"></i></div>
+      <button data-aicancel="${attr(j.id)}">Stop</button>
+      <div class="st">${esc(j.stage||'starting…')}</div></div>`;});
+  const recent=jobs[0];
+  if(recent&&!aiLive(recent)&&recent.status==='failed'&&recent.error)h+=`<div class="ai-err">${AI_label(recent)} stopped: ${esc(recent.error)}</div>`;
+  else if(recent&&recent.status==='completed'&&!jobs.some(aiLive))h+=`<div class="vnote" style="margin-top:6px">Last ${AI_label(recent).toLowerCase()}: ${esc(recent.stage||'done')}</div>`;
+  return h;
+}
+function AI_label(j){return ({verify:'Double-check',dialogue:'Missed-word sweep',vlm:'Frame scan'})[j.engine]||j.engine;}
+function AI_drawJobsOnly(){const el=document.getElementById('ai-jobs');if(el&&AI.d){el.innerHTML=AI_jobsHtml(AI.d.jobs||[]);AI_wireJobs();}}
+function AI_wireJobs(){
+  document.querySelectorAll('#D-ai [data-aicancel]').forEach(b=>b.onclick=async()=>{b.disabled=true;
+    await fetch(`/api/jobs/${encodeURIComponent(b.dataset.aicancel)}`,{method:'DELETE'}).catch(()=>{});AI_load();});
+}
+async function AI_submit(body){
+  if(AI.busy)return;AI.busy=true;
+  try{const r=await fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({mediaPath:MEDIA,engine:body.engine,options:body.options||{},force:!!body.force})});
+    if(!r.ok){const t=await r.text();alert('Could not queue: '+t.slice(0,300));}}
+  catch(e){alert('Could not reach the worker.');}
+  finally{AI.busy=false;}
+  AI_load();
+}
+function AI_bulk(ids,approved,question){
+  if(!ids.length||!confirm(question))return;
+  fetch(`/api/segments?path=${encodeURIComponent(MEDIA)}`,{method:'PATCH',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({ids,approved})}).then(r=>r.json()).then(tl=>{const by={};(tl.segments||[]).forEach(x=>by[x.id]=x);
+    SEGS.forEach(s=>{if(by[s.id])s.approved=by[s.id].approved;});D_render();AI_draw();}).catch(()=>alert('Bulk update failed.'));
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)AI_load();});
+AI_load();
 </script>
 """
 
@@ -2919,8 +3333,9 @@ function badge(it){const l={ready:it.undecidedCount+' to review',in_progress:it.
 function load(query){const tok=(q=query);
   document.getElementById('list').innerHTML='<div class="empty"><span class="spin"></span>Loading…</div>';
   document.getElementById('head').textContent='';
-  fetch(`/api/library?q=${encodeURIComponent(query)}&limit=80`).then(r=>r.json()).then(d=>{if(q!==tok)return;items=d.items||[];total=d.total||0;active=items.length?0:-1;render();}).catch(()=>{if(q!==tok)return;items=[];render();});}
+  fetch(`/api/library?q=${encodeURIComponent(query)}&limit=80`).then(r=>r.json()).then(d=>{if(q!==tok)return;items=d.items||[];total=d.total||0;unreach=d.unreachableRoots||[];active=items.length?0:-1;render();}).catch(()=>{if(q!==tok)return;items=[];render();});}
 function render(){const head=document.getElementById('head'),list=document.getElementById('list');
+  if(unreach.length){list.innerHTML=`<div class="empty" style="color:#f0b429">The worker can't reach your media folder: ${unreach.map(esc).join(', ')}.<br><br>Usually the worker's background task has no network access to the NAS. Re-run <code>install-service.ps1 -AtLogon -Restart</code> from an elevated PowerShell, so it runs in your session with your saved NAS login. It will retry on its own within a minute if the NAS was just asleep.</div>`;head.textContent='media folder unreachable';return;}
   head.textContent=q?`${total} match${total===1?'':'es'}`:`${items.filter(x=>x.status!=='reviewed').length} to review · ${items.filter(x=>x.status==='reviewed').length} reviewed`;
   if(!items.length){list.innerHTML=`<div class="empty">${q?'No video matches “'+esc(q)+'”.':'Nothing analyzed yet — search a title to open it for manual review.'}</div>`;return;}
   list.innerHTML=items.map((it,i)=>`<div class="row ${i===active?'active':''}" data-i="${i}"><div class="meta"><div class="n">${esc(it.name)}</div><div class="c">${esc(it.collection)}</div></div>${badge(it)}</div>`).join('');
@@ -2931,6 +3346,7 @@ inp.oninput=()=>{clearTimeout(timer);const v=inp.value;timer=setTimeout(()=>load
 inp.onkeydown=e=>{if(e.key==='ArrowDown'){e.preventDefault();active=Math.min(items.length-1,active+1);render();}
   else if(e.key==='ArrowUp'){e.preventDefault();active=Math.max(0,active-1);render();}
   else if(e.key==='Enter'){e.preventDefault();if(active>=0)open(items[active]);}};
+var unreach=[];
 load('');
 </script>
 """

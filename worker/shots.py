@@ -11,6 +11,7 @@ produces.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -214,6 +215,8 @@ def load_shots(path: Path) -> list[Shot]:
 
 
 def save_shots(shots: list[Shot], path: Path) -> None:
-    path.write_text(
-        json.dumps([s.__dict__ for s in shots], indent=1), encoding="utf-8"
-    )
+    # Temp file + replace: a truncated shot cache would fail every future
+    # visual pass on this film (it's loaded before anything else runs).
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps([s.__dict__ for s in shots], indent=1), encoding="utf-8")
+    os.replace(tmp, path)
