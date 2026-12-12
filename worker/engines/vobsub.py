@@ -61,23 +61,52 @@ def tesseract_path() -> Optional[str]:
     return None
 
 
+def _header_packet_count(tags: dict) -> Optional[int]:
+    """A track's packet count from the file header, when the muxer stored one.
+
+    MakeMKV and mkvmerge write ``NUMBER_OF_FRAMES`` (often with a language
+    suffix, e.g. ``NUMBER_OF_FRAMES-eng``) for every track. Reading it costs
+    nothing; counting packets with ffprobe reads the entire file — 20+
+    minutes for one film over a slow network share.
+    """
+    for key, value in (tags or {}).items():
+        if key.upper().startswith("NUMBER_OF_FRAMES"):
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
 def subtitle_packet_counts(media_path: Path) -> dict[int, dict]:
-    """Per-subtitle-stream packet counts, codec and language, in one pass."""
-    proc = subprocess.run(
-        [
-            "ffprobe", "-v", "error", "-select_streams", "s", "-count_packets",
-            "-show_entries", "stream=index,codec_name,nb_read_packets:stream_tags=language",
+    """Per-subtitle-stream packet counts, codec and language.
+
+    Header statistics first (instant); a full ``-count_packets`` read only
+    when any subtitle track lacks them.
+    """
+    def probe(count: bool) -> list[dict]:
+        cmd = ["ffprobe", "-v", "error", "-select_streams", "s"]
+        if count:
+            cmd.append("-count_packets")
+        cmd += [
+            "-show_entries", "stream=index,codec_name,nb_read_packets:stream_tags",
             "-of", "json", str(media_path),
-        ],
-        capture_output=True, text=True, errors="replace",
-    )
-    if proc.returncode != 0:
-        return {}
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        if proc.returncode != 0:
+            return []
+        return json.loads(proc.stdout or "{}").get("streams", [])
+
+    streams = probe(count=False)
+    counts = {s["index"]: _header_packet_count(s.get("tags") or {}) for s in streams}
+    if streams and any(c is None for c in counts.values()):
+        streams = probe(count=True)
+        counts = {s["index"]: int(s.get("nb_read_packets") or 0) for s in streams}
     out = {}
-    for stream in json.loads(proc.stdout or "{}").get("streams", []):
+    for stream in streams:
         out[stream["index"]] = {
             "codec": stream.get("codec_name"),
-            "packets": int(stream.get("nb_read_packets") or 0),
+            "packets": int(counts.get(stream["index"]) or 0),
             "language": (stream.get("tags") or {}).get("language", "").lower(),
         }
     return out
