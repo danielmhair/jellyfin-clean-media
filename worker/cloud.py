@@ -125,6 +125,16 @@ def configured() -> bool:
     return bool(_api_key() or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
 
 
+NO_KEY_MESSAGE = "no Claude API key: add one on the plugin's Advanced tab (Claude card), or set ANTHROPIC_API_KEY and restart the worker"
+
+
+def require_key() -> None:
+    """Fail a Claude pass up front, in plain words, when there is no key —
+    instead of at the first request with the SDK's own wording."""
+    if not configured():
+        raise CloudFatal(NO_KEY_MESSAGE)
+
+
 def client():
     import anthropic
 
@@ -220,9 +230,13 @@ def ask_json(
         # 429/5xx that survived the SDK's retries.
         raise CloudTransient(f"Claude API error {exc.status_code}: {exc.message}") from exc
     except anthropic.CredentialsError as exc:  # no key anywhere
-        raise CloudFatal(
-            "no Claude API key — add one on the plugin's Advanced tab"
-        ) from exc
+        raise CloudFatal(NO_KEY_MESSAGE) from exc
+    except TypeError as exc:
+        # The SDK raises a bare TypeError ("Could not resolve authentication
+        # method...") when it finds no key at request time.
+        if "authentication" in str(exc).lower():
+            raise CloudFatal(NO_KEY_MESSAGE) from exc
+        raise
 
     billed_model = getattr(resp, "model", None) or model
     refused = resp.stop_reason == "refusal"

@@ -287,6 +287,7 @@ class VerifyEngine(EngineAdapter):
         from ..review import MANUAL_ENGINE, load_timeline
         from ..settings import get_settings
 
+        cloud.require_key()
         stored = get_settings()
         model = options.get("model") or stored.claudeVerifyModel or cloud.OPUS
         recheck = bool(options.get("recheck"))

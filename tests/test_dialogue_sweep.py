@@ -20,6 +20,8 @@ from worker.review import save_timeline
 def isolated_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(worker_settings, "_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(worker_settings, "_current", None)
+    # Requests are stubbed; a key only has to *exist* to pass the precheck.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-not-real")
 
 
 def _film(tmp_path):

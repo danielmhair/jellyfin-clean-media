@@ -529,6 +529,10 @@ class VLMEngine(EngineAdapter):
         backend = str(options.get("backend") or stored.visionBackend or "local").lower()
         use_claude = backend == "claude"
         if use_claude:
+            try:
+                cloud.require_key()
+            except cloud.CloudFatal as exc:
+                raise RuntimeError(str(exc)) from exc
             hosts = [CLAUDE_HOST]
             per_host = max(1, min(32, int(options.get("concurrency", stored.claudeConcurrency))))
             model = options.get("model") or stored.claudeVisionModel

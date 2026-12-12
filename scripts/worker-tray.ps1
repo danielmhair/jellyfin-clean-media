@@ -106,6 +106,7 @@ function Get-EngineLabel($job) {
         'whisper'   { 'Profanity (speech)' }
         'subtitles' { 'Profanity (subtitles)' }
         'verify'    { 'Double-check' }
+        'dialogue'  { 'Missed words' }
         'render'    { 'Render' }
         default     { $job.engine }
     }
@@ -131,7 +132,10 @@ function Update-FromHealth([string]$json) {
 }
 
 function Update-FromJobs([string]$json) {
-    $jobs = @($json | ConvertFrom-Json)
+    # Windows PowerShell 5.1's ConvertFrom-Json emits a JSON array as ONE
+    # object; piping it through ForEach-Object enumerates the jobs (wrapping
+    # it in @() would not -- that made the whole list look like one job).
+    $jobs = @($json | ConvertFrom-Json | ForEach-Object { $_ })
     $running = @($jobs | Where-Object { $_.status -eq 'running' -or $_.status -eq 'rendering' })
     $state.Active = $running
     # Announce anything we saw running that has now finished or failed.
@@ -187,7 +191,7 @@ function Get-StatusText {
     if (-not $state.Online) { return 'Clean Media: OFFLINE' }
     if ($state.Active.Count) {
         $j = $state.Active[0]
-        $pct = [int]([double]$j.progress * 100)
+        $pct = [int]([double]($j.progress | Select-Object -First 1) * 100)
         $more = if ($state.Active.Count -gt 1) { " (+$($state.Active.Count - 1) more)" } else { '' }
         return "$(Get-EngineLabel $j) $pct% - $(Get-FilmName $j.mediaPath)$more"
     }
@@ -292,11 +296,13 @@ $timer = New-Object System.Windows.Forms.Timer
 # Fast while something is running so progress feels live; calmer when idle.
 $timer.Interval = 1500
 $timer.add_Tick({
-    Update-Tray
+    # A tray must never die on one bad update (an odd response, a worker
+    # mid-restart): WinForms shows an unhandled-exception dialog otherwise.
+    try { Update-Tray } catch { $tray.Text = 'Clean Media: status error (retrying)' }
     $timer.Interval = if ($state.Active.Count) { 1500 } else { 4000 }
 })
 $timer.Start()
-Update-Tray
+try { Update-Tray } catch { }
 
 [System.Windows.Forms.Application]::Run()
 $timer.Stop()

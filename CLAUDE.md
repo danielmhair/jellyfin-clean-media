@@ -224,9 +224,23 @@ release; it reads the note from the `CHANGELOG` env var.
   (`MediaBrowser.Controller.MediaSegments`, `Jellyfin.Database.…Enums`).
   Config page must not name a non-existent `data-controller`. Test the worker
   connection server-side, not from the browser (CORS).
-- **Windows service** is a Task Scheduler task (S4U). It orphans an unkillable
+- **Windows service** is a Task Scheduler task. It orphans an unkillable
   uvicorn child on stop, so **restart with `install-service.ps1 -Restart`**
   (elevated) — a bare Stop/Start leaves stale code serving on the port.
+- **This machine's worker must run `-AtLogon`**, because the media lives on the
+  NAS. The default sign-in (S4U) has **no network credentials**, so the worker
+  silently sees no media: `/api/health` shows `"mediaRoots": []`, and the review
+  page reports the folder unreachable. The canonical command, from an elevated
+  PowerShell in the repo root:
+
+  ```powershell
+  .\scripts\install-service.ps1 -MediaRoots "\\Nas\nas-8tb-hdd\Movies" -AtLogon -Restart
+  ```
+
+  `-MediaRoots` is optional on a restart (it's read back from the launcher),
+  but passing it keeps the command self-contained. Since 0.2.32 a bare
+  `-Restart` (tray, Desktop icon, plugin) keeps the task's existing sign-in
+  mode; before that it silently downgraded `-AtLogon` to S4U.
 - **The worker must run uvicorn's selector loop on Windows**
   (`--loop asyncio:SelectorEventLoop`, in both launchers). The default
   Proactor loop *closes its listening socket for good* when a client resets

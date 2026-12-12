@@ -27,6 +27,8 @@ from worker.shots import Shot, sample_times, save_shots
 def isolated_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(worker_settings, "_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(worker_settings, "_current", None)
+    # Requests are stubbed; a key only has to *exist* to pass the precheck.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-not-real")
 
 
 def _film(tmp_path, n_shots=30):
@@ -302,3 +304,20 @@ def test_claude_jobs_get_their_own_lane():
     assert JobQueue._lane_for(job("vlm", backend="local")) == "vlm"
     assert JobQueue._lane_for(job("whisper")) == "general"
     assert CLAUDE_HOST == "claude"
+
+
+def test_no_key_fails_up_front_in_plain_words(tmp_path, monkeypatch):
+    from worker.engines.dialogue_engine import DialogueEngine
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    media = tmp_path / "Some Film (2010).mkv"
+    media.write_bytes(b"x")
+    monkeypatch.setattr(cloud, "ask_json", lambda *a, **k: pytest.fail("must not send"))
+    for eng in (DialogueEngine(), VerifyEngine()):
+        with pytest.raises(cloud.CloudFatal, match="no Claude API key"):
+            eng.analyze(media, "fp", {}, _Progress())
+    media_cache = tmp_path / "shots.json"
+    save_shots([Shot(0, 0, 24, 0.0, 1.0)], media_cache)
+    with pytest.raises(RuntimeError, match="no Claude API key"):
+        VLMEngine().analyze(media, "fp", {"shots": str(media_cache), "backend": "claude"}, _Progress())
