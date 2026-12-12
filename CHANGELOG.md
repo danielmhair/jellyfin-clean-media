@@ -11,6 +11,10 @@ New entries are added automatically by the release workflow from the notes in
 [Releases page](../../releases) and in `manifest.json`.
 
 <!-- releases -->
+## 0.2.35.0 — 2026-12-12
+
+- The subtitle pass on films with DVD (image) subtitles starts in under a second instead of first reading the whole film just to pick the right track. On a slow network share that saved about 20 minutes per film.
+
 ## 0.2.34.0 — 2026-12-12
 
 - Fixed visual passes queued from the library ignoring the "Visual pass runs on: Claude" setting: they quietly ran on the local model (and waited for the analysis hours) instead.
