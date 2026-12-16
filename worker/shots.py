@@ -15,6 +15,7 @@ import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable, Optional
 
 from .retry import retry_media_read
 
@@ -110,6 +111,37 @@ def true_fps(media_path: Path) -> tuple[float, float, int]:
     return frames / duration, duration, frames
 
 
+def media_timing(media_path: Path) -> tuple[float, float, int]:
+    """(fps, duration_s, approximate frame count) from the container, quickly.
+
+    Shot detection needs only the true *duration* (it rescales its own
+    timeline onto it); the frame count is just a placeholder for the
+    one-shot fallback. :func:`true_fps` gets an exact count by decoding the
+    whole film — a second full read that, over a slow network share, cost as
+    long as the detection itself.
+    """
+    duration = media_duration(media_path)
+    fps = 0.0
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=avg_frame_rate,r_frame_rate", "-of", "json", str(media_path)],
+            capture_output=True, text=True, timeout=60,
+        ).stdout
+        stream = (json.loads(out or "{}").get("streams") or [{}])[0]
+        for key in ("avg_frame_rate", "r_frame_rate"):
+            num, _, den = str(stream.get(key) or "0/0").partition("/")
+            if float(den or 0):
+                fps = float(num) / float(den)
+                break
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    fps = fps or 24.0
+    if duration <= 0:
+        raise RuntimeError(f"could not measure duration for {media_path}")
+    return fps, duration, int(duration * fps)
+
+
 # Reaching the true duration by scaling scenedetect's timeline up by more than
 # this is not a frame-rate mislabel (telecine pulldown tops out at 29.97/23.976
 # ≈ 1.25×) but a decode that stopped well short of the film — a genuinely
@@ -117,7 +149,11 @@ def true_fps(media_path: Path) -> tuple[float, float, int]:
 _MAX_TIMELINE_STRETCH = 1.5
 
 
-def detect_shots(media_path: Path, threshold: float = 27.0) -> list[Shot]:
+def detect_shots(
+    media_path: Path,
+    threshold: float = 27.0,
+    progress: Optional[Callable[[float, str], None]] = None,
+) -> list[Shot]:
     """Detect shot boundaries, timed against the film's true duration.
 
     PySceneDetect times shots in the container's frame space. On a telecined
@@ -136,7 +172,7 @@ def detect_shots(media_path: Path, threshold: float = 27.0) -> list[Shot]:
     from scenedetect import ContentDetector, SceneManager, open_video
     from scenedetect.video_stream import VideoOpenFailure
 
-    fps, duration, frames = true_fps(media_path)
+    fps, duration, frames = media_timing(media_path)
 
     # One full detection pass. A partial decode (a dropped share read) trips the
     # coverage guard below as PartialTimeline, which retry_media_read re-runs —
@@ -149,7 +185,23 @@ def detect_shots(media_path: Path, threshold: float = 27.0) -> list[Shot]:
         video = open_video(str(media_path))
         manager = SceneManager()
         manager.add_detector(ContentDetector(threshold=threshold))
-        manager.detect_scenes(video, show_progress=False)
+        if progress is None:
+            manager.detect_scenes(video, show_progress=False)
+        else:
+            # Called at every cut found — frequent enough to show the decode
+            # moving through the film (a slow share read looked frozen).
+            last = [-1.0]
+
+            def on_cut(_frame, timecode) -> None:
+                try:
+                    frac = min(timecode.get_seconds() / duration, 1.0)
+                except Exception:  # noqa: BLE001 — progress is best-effort
+                    return
+                if frac - last[0] >= 0.01:
+                    last[0] = frac
+                    progress(frac, f"finding scene cuts: {frac * 100:.0f}% through the film")
+
+            manager.detect_scenes(video, show_progress=False, callback=on_cut)
         scenes = manager.get_scene_list()
         if not scenes:
             return [Shot(0, 0, frames, 0.0, duration)]

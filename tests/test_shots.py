@@ -68,7 +68,7 @@ def test_coverage_guard_rejects_a_partial_timeline(monkeypatch, tmp_path):
     monkeypatch.setattr(retry_mod, "BACKOFFS_S", ())  # single attempt, no sleeps
     media = tmp_path / "film.mkv"
     media.touch()
-    monkeypatch.setattr(shots_mod, "true_fps", lambda _p: (24.0, 1000.0, 24000))
+    monkeypatch.setattr(shots_mod, "media_timing", lambda _p: (24.0, 1000.0, 24000))
     _install_fake_scenedetect(monkeypatch, [(_TC(0.0), _TC(500.0))])  # only half → scale 2.0
 
     with pytest.raises(RuntimeError, match="covered only"):
@@ -84,7 +84,7 @@ def test_partial_decode_is_retried_then_succeeds(monkeypatch, tmp_path):
     monkeypatch.setattr(retry_mod, "BACKOFFS_S", (0.0,))  # retry once, no real wait
     media = tmp_path / "film.mkv"
     media.touch()
-    monkeypatch.setattr(shots_mod, "true_fps", lambda _p: (24.0, 1000.0, 24000))
+    monkeypatch.setattr(shots_mod, "media_timing", lambda _p: (24.0, 1000.0, 24000))
 
     # First pass sees only 11% of the film (the Green Lantern failure); the
     # retry sees the whole thing.
@@ -125,7 +125,7 @@ def test_open_failure_is_retried_then_succeeds(monkeypatch, tmp_path):
     monkeypatch.setattr(retry_mod, "BACKOFFS_S", (0.0,))  # retry once, no real wait
     media = tmp_path / "film.mkv"
     media.touch()
-    monkeypatch.setattr(shots_mod, "true_fps", lambda _p: (24.0, 1000.0, 24000))
+    monkeypatch.setattr(shots_mod, "media_timing", lambda _p: (24.0, 1000.0, 24000))
 
     opens = iter([
         VideoOpenFailure("Ensure file is valid video and system dependencies are up to date."),
@@ -167,7 +167,7 @@ def test_telecine_undercoverage_is_rescaled_not_rejected(monkeypatch, tmp_path):
     media = tmp_path / "film.mkv"
     media.touch()
     # scenedetect sees the film as 930s; it is really 1000s (the frame-rate lie).
-    monkeypatch.setattr(shots_mod, "true_fps", lambda _p: (23.976, 1000.0, 23976))
+    monkeypatch.setattr(shots_mod, "media_timing", lambda _p: (23.976, 1000.0, 23976))
     _install_fake_scenedetect(monkeypatch, [
         (_TC(0.0), _TC(465.0)),
         (_TC(465.0), _TC(930.0)),
@@ -191,7 +191,7 @@ def test_overshooting_timeline_is_shrunk_to_the_duration(monkeypatch, tmp_path):
 
     media = tmp_path / "film.mkv"
     media.touch()
-    monkeypatch.setattr(shots_mod, "true_fps", lambda _p: (30.0, 1000.0, 30000))
+    monkeypatch.setattr(shots_mod, "media_timing", lambda _p: (30.0, 1000.0, 30000))
     _install_fake_scenedetect(monkeypatch, [(_TC(0.0), _TC(1250.0))])  # 1.25x too long
 
     shots = shots_mod.detect_shots(media)
@@ -205,7 +205,7 @@ def test_no_scenes_falls_back_to_one_full_length_shot(monkeypatch, tmp_path):
 
     media = tmp_path / "film.mkv"
     media.touch()
-    monkeypatch.setattr(shots_mod, "true_fps", lambda _p: (24.0, 1000.0, 24000))
+    monkeypatch.setattr(shots_mod, "media_timing", lambda _p: (24.0, 1000.0, 24000))
     _install_fake_scenedetect(monkeypatch, [])
 
     shots = shots_mod.detect_shots(media)

@@ -618,7 +618,9 @@ class VLMEngine(EngineAdapter):
                 shots = None
         if shots is None:
             progress(0.0, "detecting shots")
-            shots = detect_shots(media_path)
+            shots = detect_shots(
+                media_path, progress=lambda f, s: progress(0.05 * f, s)
+            )
             save_shots(shots, cache)
             progress(0.05, f"detected {len(shots)} shots")
 
