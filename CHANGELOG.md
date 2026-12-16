@@ -11,6 +11,10 @@ New entries are added automatically by the release workflow from the notes in
 [Releases page](../../releases) and in `manifest.json`.
 
 <!-- releases -->
+## 0.2.39.0 — 2026-12-16
+
+- The visual pass starts much sooner on films on a network share: finding the scene cuts now reads the film once instead of twice, and shows how far through the film it is instead of sitting on "detecting shots".
+
 ## 0.2.38.0 — 2026-12-12
 
 - The tray icon no longer floods you with pop-ups: job notifications are combined into at most one a minute ("5 jobs finished, 1 failed…"), and instant re-apply jobs don't notify at all. The worker going offline and Claude pausing still notify straight away.

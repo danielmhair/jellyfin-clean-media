@@ -9,6 +9,14 @@
     "imageUrl": "",
     "versions": [
       {
+        "version": "0.2.39.0",
+        "changelog": "- The visual pass starts much sooner on films on a network share: finding the scene cuts now reads the film once instead of twice, and shows how far through the film it is instead of sitting on \"detecting shots\".",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://raw.githubusercontent.com/danielmhair/jellyfin-clean-media/main/plugin/releases/clean-media-0.2.39.0.zip",
+        "checksum": "bf086606458a20f6d8d5fbedd5a308d7",
+        "timestamp": "2026-12-16T16:58:42"
+      },
+      {
         "version": "0.2.38.0",
         "changelog": "- The tray icon no longer floods you with pop-ups: job notifications are combined into at most one a minute (\"5 jobs finished, 1 failed\u2026\"), and instant re-apply jobs don't notify at all. The worker going offline and Claude pausing still notify straight away.\n- Every pass that reads a whole film now shows how far it has got (\"reading subtitles from the film: 43% of 5.4 GB\"), so a slow network read no longer looks frozen. The speech pass reads the audio straight from the network share instead of copying the whole film to local disk first (the copy is now only a fallback if the direct read fails).",
         "targetAbi": "10.11.0.0",
