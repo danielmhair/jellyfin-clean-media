@@ -11,6 +11,10 @@ New entries are added automatically by the release workflow from the notes in
 [Releases page](../../releases) and in `manifest.json`.
 
 <!-- releases -->
+## 0.2.40.0 — 2026-12-20
+
+- Fixed visual findings that spanned an entire film. A few films had a broken saved scene-cut list (one "scene" for the whole film), so every finding covered the whole film. Such a list is now recognised and rebuilt, and if a film has no detectable cuts (very dark films), short time windows are used instead. Re-applying filters fixes an already-scanned film without a new Claude scan.
+
 ## 0.2.39.0 — 2026-12-16
 
 - The visual pass starts much sooner on films on a network share: finding the scene cuts now reads the film once instead of twice, and shows how far through the film it is instead of sitting on "detecting shots".

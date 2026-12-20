@@ -1,3 +1,1 @@
 <!-- Next plugin release changelog. Claude Code writes the user-facing notes here with each plugin change; the release workflow uses it as the changelog, then resets this file. Empty => the release falls back to the commit message. -->
-
-- Fixed visual findings that spanned an entire film. A few films had a broken saved scene-cut list (one "scene" for the whole film), so every finding covered the whole film. Such a list is now recognised and rebuilt, and if a film has no detectable cuts (very dark films), short time windows are used instead. Re-applying filters fixes an already-scanned film without a new Claude scan.
