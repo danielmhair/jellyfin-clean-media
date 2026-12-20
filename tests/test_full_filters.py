@@ -212,3 +212,27 @@ def test_reapply_job_keeps_the_films_scan_backend(tmp_path, monkeypatch):
     queued = main._reapply_film(media)
     job = store.get_job(queued[0]["jobId"])
     assert job.options["backend"] == "local" and job.options["reapply"] is True
+
+
+def test_a_whole_film_single_shot_is_recognised_as_broken():
+    from worker.shots import shots_look_wrong, time_windows
+
+    assert shots_look_wrong([Shot(0, 0, 250000, 0.0, 10500.0)])
+    real = [Shot(i, 0, 0, i * 4.0, (i + 1) * 4.0) for i in range(2500)]
+    assert not shots_look_wrong(real)
+    assert not shots_look_wrong([Shot(0, 0, 100, 0.0, 300.0)])  # a 5-minute clip may be one shot
+    windows = time_windows(20.0, 6.0)
+    assert [round(w.start_s) for w in windows] == [0, 6, 12, 18] and windows[-1].end_s == 20.0
+
+
+def test_frames_are_placed_into_shots_by_time(tmp_path):
+    """Observations saved against an old (broken) shot list still land in
+    the right shots of a rebuilt list."""
+    shots = {i: Shot(i, 0, 0, i * 10.0, (i + 1) * 10.0) for i in range(30)}
+    observed = {  # all saved as "shot 0" by a broken one-shot list
+        "0:15.00": {"o": ["blood_visible"], "d": "a"},
+        "0:250.00": {"o": ["blood_visible"], "d": "b"},
+    }
+    enabled = frozenset({"violence_graphic"})
+    segs = VLMEngine()._segments_from_observed(observed, shots, enabled, {"padShots": 0})
+    assert [(s.startMs, s.endMs) for s in segs] == [(10000, 20000), (250000, 260000)]

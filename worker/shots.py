@@ -142,6 +142,32 @@ def media_timing(media_path: Path) -> tuple[float, float, int]:
     return fps, duration, int(duration * fps)
 
 
+#: A feature film's shots average a few seconds. A list averaging longer than
+#: this found (almost) no cuts — detection failed, e.g. on a very dark film.
+MAX_PLAUSIBLE_AVG_SHOT_S = 60.0
+#: Length of the stand-in "shots" used when no real cuts could be found, so
+#: findings stay pinned to short moments instead of one whole-film "scene".
+FALLBACK_WINDOW_S = 6.0
+
+
+def shots_look_wrong(shots: list[Shot]) -> bool:
+    """True for a shot list that can't be a real film's cut list."""
+    if not shots:
+        return True
+    span = max(s.end_s for s in shots) - min(s.start_s for s in shots)
+    return span > 600 and span / len(shots) > MAX_PLAUSIBLE_AVG_SHOT_S
+
+
+def time_windows(duration_s: float, window_s: float = FALLBACK_WINDOW_S, fps: float = 24.0) -> list[Shot]:
+    """Fixed-length stand-in shots covering the whole film."""
+    shots, t, i = [], 0.0, 0
+    while t < duration_s:
+        end = min(duration_s, t + window_s)
+        shots.append(Shot(i, int(t * fps), int(end * fps), t, end))
+        t, i = end, i + 1
+    return shots
+
+
 # Reaching the true duration by scaling scenedetect's timeline up by more than
 # this is not a frame-rate mislabel (telecine pulldown tops out at 29.97/23.976
 # ≈ 1.25×) but a decode that stopped well short of the film — a genuinely

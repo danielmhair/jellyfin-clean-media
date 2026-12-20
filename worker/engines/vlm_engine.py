@@ -36,7 +36,10 @@ from .. import filters as F
 from ..models import Segment, Timeline
 from ..policy import DEFAULT_FIELD_GUIDANCE, OBSERVATIONS, Policy, classify, observe_json_footer
 from ..settings import get_settings
-from ..shots import Shot, detect_shots, load_shots, sample_times, save_shots
+from ..shots import (
+    Shot, detect_shots, load_shots, media_duration, sample_times, save_shots,
+    shots_look_wrong, time_windows,
+)
 from .base import EngineAdapter, ProgressCb
 
 # Most serious first, so a shot is described by its worst moment.
@@ -611,6 +614,11 @@ class VLMEngine(EngineAdapter):
             try:
                 shots = load_shots(cache)
                 progress(0.02, f"loaded {len(shots)} cached shots")
+                if shots_look_wrong(shots):
+                    # e.g. one "shot" for a whole film, left by a detection
+                    # that found no cuts: every finding would span the film.
+                    progress(0.0, f"saved shot list is implausible ({len(shots)} shot(s)); detecting again")
+                    shots = None
             except (ValueError, TypeError, OSError) as exc:
                 # A damaged cache is just a cache: rebuild it rather than
                 # failing this film's visual pass forever.
@@ -621,6 +629,11 @@ class VLMEngine(EngineAdapter):
             shots = detect_shots(
                 media_path, progress=lambda f, s: progress(0.05 * f, s)
             )
+            if shots_look_wrong(shots):
+                # Detection found (almost) no cuts — typically a very dark
+                # film. Short time windows keep findings pinned to moments.
+                shots = time_windows(media_duration(media_path))
+                progress(0.05, f"no reliable scene cuts found; using {len(shots)} short time windows instead")
             save_shots(shots, cache)
             progress(0.05, f"detected {len(shots)} shots")
 
@@ -969,15 +982,24 @@ class VLMEngine(EngineAdapter):
         has a beer in shot is three findings, each judged on its own, so
         turning one filter off removes exactly that one.
         """
+        import bisect
+
+        # Place each frame by its *time*, not the shot number saved with it:
+        # a film's shot list can be rebuilt (a broken one replaced), and the
+        # same observations must land in the new shots.
+        ordered = sorted(by_shot.values(), key=lambda s: s.start_s)
+        starts = [s.start_s for s in ordered]
         per_cat: dict[str, dict[int, dict]] = {}
         for key, entry in observed.items():
             try:
-                shot_s, when_s = key.split(":")
-                shot_idx, when = int(shot_s), float(when_s)
+                _shot_s, when_s = key.split(":")
+                when = float(when_s)
             except ValueError:
                 continue
-            if shot_idx not in by_shot:
+            pos = bisect.bisect_right(starts, when) - 1
+            if pos < 0:
                 continue
+            shot_idx = ordered[pos].index
             if entry.get("r"):
                 cats = {"needs_review"}
             else:
