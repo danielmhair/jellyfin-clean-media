@@ -11,6 +11,10 @@ New entries are added automatically by the release workflow from the notes in
 [Releases page](../../releases) and in `manifest.json`.
 
 <!-- releases -->
+## 0.2.45.0 — 2026-12-21
+
+- Claude Opus 5.6 and Sonnet 5.6 can now be chosen on the Advanced tab, and Opus 5.6 is the default for double-checks and the missed-word sweep. If you already saved a double-check model, pick Opus 5.6 there to switch. The per-film prices shown next to each frame model now match measured costs: Haiku 5.5 stays the recommended choice for scanning frames.
+
 ## 0.2.44.0 — 2026-12-21
 
 - Reaching your Anthropic monthly spending limit now pauses the Claude work, the same as running out of credit, instead of failing every Claude job one after another. Once the limit resets (or you raise it), press Resume queue.
