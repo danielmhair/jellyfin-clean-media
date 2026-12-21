@@ -342,3 +342,24 @@ def test_queued_visual_pass_takes_the_default_backend(tmp_path, monkeypatch):
         assert JobQueue._lane_for(job) == "cloud"
     local = q.submit(JobCreate(mediaPath=str(media), engine="vlm", options={"backend": "local"}))
     assert local.options["backend"] == "local"
+
+
+def test_spending_limit_holds_instead_of_retrying(monkeypatch):
+    """A monthly spending limit arrives as a 429; it must pause the Claude
+    work (like no credit), not be retried as a passing rate limit."""
+    import anthropic
+    import httpx2
+
+    req = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    resp = httpx2.Response(429, request=req, json={"error": {"type": "rate_limit_error",
+                           "message": "You have reached your specified API usage limits."}})
+    err = anthropic.EnforcedSpendLimitReachedError("You have reached your specified API usage limits.",
+                                                   response=resp, body=None)
+
+    class FakeMessages:
+        def create(self, **kw):
+            raise err
+
+    monkeypatch.setattr(cloud, "client", lambda: SimpleNamespace(messages=FakeMessages()))
+    with pytest.raises(cloud.CloudNoCredit, match="spending limit"):
+        cloud.ask_json(cloud.HAIKU, "sys", [{"type": "text", "text": "x"}], {"type": "object"})

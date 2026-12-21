@@ -164,6 +164,23 @@ def reset_clients() -> None:
         _clients.clear()
 
 
+def _spend_limit_errors() -> tuple:
+    """The SDK's "spending limit reached" errors present in this version."""
+    import anthropic
+
+    names = ("EnforcedSpendLimitReachedError", "ContractSpendLimitReachedError",
+             "LinkedOrganizationSpendLimitReachedError")
+    found = tuple(getattr(anthropic, n) for n in names if hasattr(anthropic, n))
+    return found or (_NeverRaised,)
+
+
+class _NeverRaised(Exception):
+    """Placeholder so the except clause stays valid on an SDK without them."""
+
+
+_SPEND_LIMIT_ERRORS: tuple = (_NeverRaised,)
+
+
 def _schema_format(schema: dict) -> dict:
     return {"type": "json_schema", "schema": schema}
 
@@ -185,6 +202,10 @@ def ask_json(
     input price for it once and ~10% after that.
     """
     import anthropic
+
+    global _SPEND_LIMIT_ERRORS
+    if _SPEND_LIMIT_ERRORS == (_NeverRaised,):
+        _SPEND_LIMIT_ERRORS = _spend_limit_errors()
 
     system_blocks = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
     messages = [{"role": "user", "content": content}]
@@ -225,6 +246,11 @@ def ask_json(
         if "credit" in msg.lower() or "billing" in msg.lower():
             raise CloudNoCredit(f"Claude account has no credit left: {msg}") from exc
         raise CloudFatal(f"Claude refused the request format: {msg}") from exc
+    except _SPEND_LIMIT_ERRORS as exc:
+        # The account's monthly spending limit (or a contract/linked-org
+        # limit) is reached. These arrive as 429s, which would otherwise be
+        # retried as a passing rate limit until the pass failed. Hold instead.
+        raise CloudNoCredit(f"Claude spending limit reached: {exc.message}") from exc
     except anthropic.NotFoundError as exc:
         raise CloudFatal(f"model {model} is not available to this key: {exc.message}") from exc
     except (anthropic.APIConnectionError, anthropic.APITimeoutError) as exc:

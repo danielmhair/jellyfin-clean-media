@@ -755,11 +755,11 @@ class JobQueue:
                 # other Claude job waits behind it until Resume.
                 job = self.store.get_job(job_id) or job
                 job.status = JobStatus.queued
-                job.stage = "paused — Claude credit ran out; add credit, then Resume"
+                job.stage = "paused — Claude credit or spending limit reached; add credit or wait for the limit to reset, then Resume"
                 self.store.save_job(job)
                 with self._cond:
                     self._cloud_hold = "credit"
-                log.warning("job %s held: Claude credit ran out; Claude jobs paused until Resume", job_id)
+                log.warning("job %s held: Claude credit/spending limit reached; Claude jobs paused until Resume", job_id)
                 return
             job = self.store.get_job(job_id) or job
             job.status = JobStatus.failed

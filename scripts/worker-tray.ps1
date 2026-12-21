@@ -133,7 +133,7 @@ function Update-FromHealth([string]$json) {
     $state.Paused = [bool]$h.paused
     $state.QueueSize = [int]$h.queueSize
     $hold = "$($h.claudeHold)"
-    if ($hold -and -not $state.ClaudeHold) { Show-Balloon 'Claude paused' 'Claude credit ran out. Add credit, then Resume queue.' 'Warning' }
+    if ($hold -and -not $state.ClaudeHold) { Show-Balloon 'Claude paused' 'Claude credit or spending limit reached. Add credit or wait for the limit to reset, then Resume queue.' 'Warning' }
     $state.ClaudeHold = $hold
     if ($wasOnline -eq $false) { Show-Balloon 'Clean Media Worker' "Back online (v$($h.version))." }
 }
@@ -229,7 +229,7 @@ function Get-StatusText {
         return "$(Get-EngineLabel $j) $pct% - $(Get-FilmName $j.mediaPath)$more"
     }
     if ($state.Paused) { return "Clean Media: queue paused ($($state.QueueSize) waiting)" }
-    if ($state.ClaudeHold) { return "Clean Media: Claude paused (out of credit)" }
+    if ($state.ClaudeHold) { return "Clean Media: Claude paused (credit/limit)" }
     if ($state.QueueSize) { return "Clean Media: $($state.QueueSize) job(s) queued" }
     return "Clean Media: online, idle (v$($state.Version))"
 }
