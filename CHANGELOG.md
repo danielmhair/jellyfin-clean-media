@@ -11,6 +11,10 @@ New entries are added automatically by the release workflow from the notes in
 [Releases page](../../releases) and in `manifest.json`.
 
 <!-- releases -->
+## 0.2.42.0 — 2026-12-21
+
+- Movie folders renamed to include an ID tag, like "Film (2014) [imdbid-tt1234567]", work again: clean copies are still written beside the film as "Film (2014) - Clean.mkv" instead of into a cleaned/ subfolder, and existing clean copies are still recognised as copies rather than analysed as films.
+
 ## 0.2.41.0 — 2026-12-21
 
 - The Claude frame scan now asks only about the categories you have ticked. Fewer questions per frame was measurably more accurate in testing (about half the false alarms) and cheaper, and fewer findings means a cheaper double-check. Ticking a new visual category later needs a new frame scan for films already scanned. The "gore" category now means dark, brutal violence (severed parts, torture, a brutal killing with heavy blood), not an ordinary cut or bloody nose.
