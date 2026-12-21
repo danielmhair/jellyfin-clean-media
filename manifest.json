@@ -9,6 +9,14 @@
     "imageUrl": "",
     "versions": [
       {
+        "version": "0.2.44.0",
+        "changelog": "- Reaching your Anthropic monthly spending limit now pauses the Claude work, the same as running out of credit, instead of failing every Claude job one after another. Once the limit resets (or you raise it), press Resume queue.",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://raw.githubusercontent.com/danielmhair/jellyfin-clean-media/main/plugin/releases/clean-media-0.2.44.0.zip",
+        "checksum": "1d288cb2eb2176d79539041ed23113ff",
+        "timestamp": "2026-12-21T17:35:48"
+      },
+      {
         "version": "0.2.43.0",
         "changelog": "- A subtitle pass whose read of the film drops partway over the network (\"Error during demuxing: Invalid argument\") now retries instead of failing.",
         "targetAbi": "10.11.0.0",

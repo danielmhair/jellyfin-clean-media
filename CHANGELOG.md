@@ -11,6 +11,10 @@ New entries are added automatically by the release workflow from the notes in
 [Releases page](../../releases) and in `manifest.json`.
 
 <!-- releases -->
+## 0.2.44.0 — 2026-12-21
+
+- Reaching your Anthropic monthly spending limit now pauses the Claude work, the same as running out of credit, instead of failing every Claude job one after another. Once the limit resets (or you raise it), press Resume queue.
+
 ## 0.2.43.0 — 2026-12-21
 
 - A subtitle pass whose read of the film drops partway over the network ("Error during demuxing: Invalid argument") now retries instead of failing.
