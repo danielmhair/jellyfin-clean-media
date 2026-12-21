@@ -30,6 +30,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
+from ..retry import retry_media_read
 from ..models import Segment, Timeline
 from .base import EngineAdapter, ProgressCb
 from .mute_render import render_muted
@@ -102,7 +103,14 @@ class SubtitleEngine(EngineAdapter):
         if stream is not None:
             out = media_path.with_name(f"{media_path.stem}.{language}.srt")
             progress(0.2, f"extracting subtitle stream {stream}")
-            extract_srt(media_path, stream, out, progress)
+            # A long read over the network share can drop partway ("Error
+            # during demuxing: Invalid argument") at a random point; a fresh
+            # attempt almost always gets through, so retry before failing.
+            retry_media_read(
+                lambda: extract_srt(media_path, stream, out, progress),
+                transient=(RuntimeError,),
+                on_retry=lambda exc: progress(0.2, f"subtitle read dropped; retrying ({str(exc).splitlines()[0][:60]})"),
+            )
             return parse_srt(out), out
 
         # Most DVD rips carry only bitmap subtitles. OCR still beats ASR on

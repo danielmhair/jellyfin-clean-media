@@ -152,3 +152,27 @@ def test_word_matches_handles_possessive_and_inflection():
     assert m("damn", "damnit")  # subtitle joined what whisper split
     assert not m("horse", "whore")  # a mishear must not count
     assert not m("go", "god")  # too short to be a safe prefix
+
+
+def test_a_dropped_subtitle_read_is_retried(tmp_path, monkeypatch):
+    """A long read over the share can drop partway; the pass retries it."""
+    import worker.engines.subtitle_engine as se
+    import worker.retry as retry_mod
+
+    monkeypatch.setattr(retry_mod, "BACKOFFS_S", (0.0, 0.0))
+    media = tmp_path / "Some Film (2010).mkv"
+    media.write_bytes(b"x")
+    monkeypatch.setattr(se, "external_srt", lambda p: None)
+    monkeypatch.setattr(se, "find_text_subtitle_stream", lambda p, lang: 3)
+    calls = {"n": 0}
+
+    def flaky(media_path, stream, out, progress=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("subtitle extraction failed:\nError during demuxing: Invalid argument")
+        out.write_text("1\n00:00:01,000 --> 00:00:02,000\nhello there\n", encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(se, "extract_srt", flaky)
+    cues, path = se.SubtitleEngine()._load_cues(media, "eng", lambda f, s: None)
+    assert calls["n"] == 2 and cues and cues[0].text == "hello there"
