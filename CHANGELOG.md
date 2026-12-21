@@ -11,6 +11,10 @@ New entries are added automatically by the release workflow from the notes in
 [Releases page](../../releases) and in `manifest.json`.
 
 <!-- releases -->
+## 0.2.41.0 — 2026-12-21
+
+- The Claude frame scan now asks only about the categories you have ticked. Fewer questions per frame was measurably more accurate in testing (about half the false alarms) and cheaper, and fewer findings means a cheaper double-check. Ticking a new visual category later needs a new frame scan for films already scanned. The "gore" category now means dark, brutal violence (severed parts, torture, a brutal killing with heavy blood), not an ordinary cut or bloody nose.
+
 ## 0.2.40.0 — 2026-12-20
 
 - Fixed visual findings that spanned an entire film. A few films had a broken saved scene-cut list (one "scene" for the whole film), so every finding covered the whole film. Such a list is now recognised and rebuilt, and if a film has no detectable cuts (very dark films), short time windows are used instead. Re-applying filters fixes an already-scanned film without a new Claude scan.
