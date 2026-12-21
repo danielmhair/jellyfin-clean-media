@@ -214,7 +214,7 @@ def _observe_prompt() -> str:
         + observe_json_footer()
     )
 
-def _observe_prompt_full() -> str:
+def _observe_prompt_full(keys: Optional[list] = None) -> str:
     """The Claude frame prompt: every observation on the full filter list.
 
     Same shape as :func:`_observe_prompt` (fixed calibration, per-field
@@ -224,11 +224,12 @@ def _observe_prompt_full() -> str:
     accuracy with this many questions per image; Claude doesn't.
     """
     overrides = get_settings().vlmGuidance
+    keys = list(keys) if keys else list(F.VISUAL_OBSERVATIONS)
     lines = [
-        f'- "{key}": {(overrides.get(key) or "").strip() or text}'
-        for key, text in F.VISUAL_OBSERVATIONS.items()
+        f'- "{key}": {(overrides.get(key) or "").strip() or F.VISUAL_OBSERVATIONS[key]}'
+        for key in keys
     ]
-    footer = {k: False for k in F.VISUAL_OBSERVATIONS}
+    footer = {k: False for k in keys}
     footer["description"] = "<what you see, under 12 words>"
     return (
         _OBSERVE_INTRO
@@ -497,10 +498,10 @@ class VLMEngine(EngineAdapter):
     # -- Claude backend -----------------------------------------------------
 
     @staticmethod
-    def _claude_schema() -> dict:
-        # Every observation is required: the model can't skip a category, so
-        # every frame really is checked for everything on the list.
-        keys = list(F.VISUAL_OBSERVATIONS)
+    def _claude_schema(keys: Optional[list] = None) -> dict:
+        # Every asked observation is required: the model can't skip one, so
+        # every frame really is checked for every ticked category.
+        keys = list(keys) if keys else list(F.VISUAL_OBSERVATIONS)
         props: dict[str, Any] = {k: {"type": "boolean"} for k in keys}
         props["description"] = {"type": "string"}
         props["guide_match"] = {"type": "string"}
@@ -555,7 +556,7 @@ class VLMEngine(EngineAdapter):
                 },
                 {"type": "text", "text": "Report this frame."},
             ],
-            self._claude_schema(),
+            self._claude_schema(getattr(self, "_claude_keys", None)),
             meter=meter,
             max_tokens=400,
             effort="low",
@@ -638,8 +639,16 @@ class VLMEngine(EngineAdapter):
             progress(0.05, f"detected {len(shots)} shots")
 
         enabled = enabled_visual(stored, options)
-        prompt = _observe_prompt_full() if use_claude else _observe_prompt()
-        obs_keys = list(F.VISUAL_OBSERVATIONS) if use_claude else list(OBSERVATIONS)
+        if use_claude:
+            # Ask only what the ticked filters need (see filters.OBSERVATIONS_FOR).
+            obs_keys = F.observations_for(enabled) or list(F.VISUAL_OBSERVATIONS)
+            prompt = _observe_prompt_full(obs_keys)
+            # The per-frame request's schema must ask exactly these. (One
+            # Claude visual pass runs at a time: the cloud lane is serial.)
+            self._claude_keys = obs_keys
+        else:
+            obs_keys = list(OBSERVATIONS)
+            prompt = _observe_prompt()
         guide_text = ""
         claude_system = ""
         meter = None

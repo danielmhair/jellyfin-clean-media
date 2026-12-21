@@ -1,1 +1,3 @@
 <!-- Next plugin release changelog. Claude Code writes the user-facing notes here with each plugin change; the release workflow uses it as the changelog, then resets this file. Empty => the release falls back to the commit message. -->
+
+- The Claude frame scan now asks only about the categories you have ticked. Fewer questions per frame was measurably more accurate in testing (about half the false alarms) and cheaper, and fewer findings means a cheaper double-check. Ticking a new visual category later needs a new frame scan for films already scanned. The "gore" category now means dark, brutal violence (severed parts, torture, a brutal killing with heavy blood), not an ordinary cut or bloody nose.

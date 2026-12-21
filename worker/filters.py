@@ -144,7 +144,7 @@ VISUAL_OBSERVATIONS: dict[str, str] = {
     "male_revealing": "a man in briefs, a Speedo, or form-fitting underwear.",
     "violence_action": "someone is being hit, kicked, shot, stabbed, choked or otherwise attacked right now, or a weapon is aimed at or held against a person. Sparring in sport, play-fighting and a holstered weapon are false.",
     "blood_visible": "blood or a bloody injury is visible on a real person or creature.",
-    "gore": "severed body parts, exposed organs or brain, a decapitation, or excessive blood splatter.",
+    "gore": "dark, brutal violence: severed body parts, exposed organs or brain, a decapitation, torture, or a brutal killing with heavy blood. Ordinary fighting, gunfire, or a cut or bloody nose is false.",
     "dead_body": "a dead body is visible (not someone asleep or unconscious).",
     "disturbing_injury": "a gross wound or scar, an object stuck into a living person, a burning body, or a mass grave.",
     "alcohol": "someone is drinking, or holding, an alcoholic drink (beer, wine, spirits).",
@@ -163,6 +163,42 @@ OBSERVE_NOTES = (
     "on a screen within the film (a TV, a phone) counts only if it is clearly "
     "visible."
 )
+
+
+#: Which observations each visual filter needs answered. The frame prompt asks
+#: only for what the ticked filters need: fewer questions per image is cheaper
+#: and keeps the model's attention on what this family actually filters.
+#: (Nudity's observations are included wherever a filter is defined as
+#: "not nudity", so that exclusion can still be decided.)
+OBSERVATIONS_FOR: dict[str, tuple[str, ...]] = {
+    "suggestive": ("sexualised_framing",),
+    "sex_implied": ("sex_implied",),
+    "sexual_activity": ("sex_act",),
+    "sexual_assault": ("sexual_assault",),
+    "nudity": ("female_topless", "buttocks_or_genitals"),
+    "nudity_implied": ("implied_nudity", "female_topless", "buttocks_or_genitals"),
+    "kissing": ("kissing", "kissing_sexual"),
+    "intense_kissing": ("kissing_sexual",),
+    "immodesty": ("underwear_only", "revealing_clothing", "female_topless", "buttocks_or_genitals"),
+    "immodesty_male": ("male_revealing",),
+    "shirtless": ("male_shirtless",),
+    "violence": ("violence_action", "blood_visible"),
+    "violence_graphic": ("blood_visible", "violence_action", "dead_body"),
+    "gore": ("gore",),
+    "disturbing": ("disturbing_injury", "dead_body", "blood_visible"),
+    "alcohol": ("alcohol",),
+    "smoking": ("smoking",),
+    "drugs": ("drugs",),
+    "vulgar_gestures": ("vulgar_gesture",),
+    "scary": ("frightening",),
+    "medical": ("medical",),
+}
+
+
+def observations_for(enabled) -> list[str]:
+    """The observations to ask about for these enabled filters, in catalog order."""
+    wanted = {o for f in enabled for o in OBSERVATIONS_FOR.get(f, ())}
+    return [k for k in VISUAL_OBSERVATIONS if k in wanted]
 
 
 def visual_categories(obs: dict) -> set[str]:

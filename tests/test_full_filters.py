@@ -94,11 +94,14 @@ def test_a_frame_with_several_problems_is_several_findings_and_reapply_is_free(t
     tl, _ = eng.analyze(media, "fp", opts, lambda f, s: None)
     assert {s.category for s in tl.segments} == set()  # violence & alcohol are off by default
 
-    # Tick them on and re-apply: same frames, nothing sent.
+    # Tick them on and re-apply: same frames, nothing sent. Violence's
+    # question was asked (graphic violence, on by default, needs it), so it
+    # re-applies; alcohol's wasn't (nothing ticked needed it), so it can't —
+    # the price of asking only what's ticked.
     worker_settings.set_settings(worker_settings.WorkerSettings(filters={"violence": True, "alcohol": True}))
     monkeypatch.setattr(eng, "_ask_claude", lambda *a: pytest.fail("re-apply must not scan"))
     tl, _ = eng.analyze(media, "fp", {**opts, "reapply": True}, lambda f, s: None)
-    assert sorted({s.category for s in tl.segments}) == ["alcohol", "violence"]
+    assert sorted({s.category for s in tl.segments}) == ["violence"]
     assert all(s.engineRef.startswith(s.category + ":") for s in tl.segments)
 
 
@@ -236,3 +239,22 @@ def test_frames_are_placed_into_shots_by_time(tmp_path):
     enabled = frozenset({"violence_graphic"})
     segs = VLMEngine()._segments_from_observed(observed, shots, enabled, {"padShots": 0})
     assert [(s.startMs, s.endMs) for s in segs] == [(10000, 20000), (250000, 260000)]
+
+
+def test_only_the_ticked_categories_are_asked_about():
+    focused = {"shirtless", "intense_kissing", "nudity", "nudity_implied", "sexual_activity",
+               "sex_implied", "sexual_assault", "suggestive", "gore"}
+    keys = F.observations_for(focused)
+    assert set(keys) == {"male_shirtless", "kissing_sexual", "female_topless", "buttocks_or_genitals",
+                         "implied_nudity", "sex_act", "sex_implied", "sexual_assault",
+                         "sexualised_framing", "gore"}
+    assert "blood_visible" not in keys and "drugs" not in keys and "alcohol" not in keys
+    schema = VLMEngine._claude_schema(keys)
+    assert set(schema["required"]) == set(keys) | {"description", "guide_match"}
+    from worker.engines.vlm_engine import _observe_prompt_full
+    prompt = _observe_prompt_full(keys)
+    assert '"gore"' in prompt and '"alcohol"' not in prompt
+    # Every filter's needs are real observations.
+    for needs in F.OBSERVATIONS_FOR.values():
+        assert set(needs) <= set(F.VISUAL_OBSERVATIONS)
+    assert set(F.OBSERVATIONS_FOR) == set(F.VISUAL_IDS)
