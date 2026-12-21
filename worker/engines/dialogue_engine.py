@@ -13,7 +13,7 @@ only sees what was already flagged. This pass gives a strong model the
 ids — and asks for every instance. Anything not already flagged becomes a
 new finding, timed to the spoken word wherever the transcript has it.
 
-Text only (no images), so a full film is ~$0.25 on Opus 5.5. Like every
+Text only (no images), so a full film is ~$0.25 on Opus 5.6. Like every
 other engine, its findings are proposals: nothing is acted on until the
 administrator approves it.
 """

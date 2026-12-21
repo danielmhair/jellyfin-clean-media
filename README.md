@@ -353,9 +353,9 @@ default visual backend.
 
 | | What it does | Model (default) | Typical cost |
 |---|---|---|---|
-| **Scan frames** | Judges every sampled frame (~36 per minute of film), same observations as the local pass | Claude Haiku 5.5 | ~$0.40 per film, a few minutes |
-| **Find missed words** | Reads the whole dialogue (subtitles + speech transcript) for swear words the word list missed (variants, minced forms, words Whisper softened like "God" → "gosh") and adds them as new findings, timed to the spoken word | Claude Opus 5.5 | ~$0.25 per film |
-| **Double-check** | Re-checks only the *undecided, flagged* findings: each scene as 3 frames, each word with its subtitle and speech-transcript context | Claude Opus 5.5 | cents per film, scales with what was flagged |
+| **Scan frames** | Judges every sampled frame (~36 per minute of film), same observations as the local pass | Claude Haiku 5.5 | ~$0.60 per film, a few minutes |
+| **Find missed words** | Reads the whole dialogue (subtitles + speech transcript) for swear words the word list missed (variants, minced forms, words Whisper softened like "God" → "gosh") and adds them as new findings, timed to the spoken word | Claude Opus 5.6 | ~$0.25 per film |
+| **Double-check** | Re-checks only the *undecided, flagged* findings: each scene as 3 frames, each word with its subtitle and speech-transcript context | Claude Opus 5.6 | cents per film, scales with what was flagged |
 
 The double-check marks each finding **confirmed / rejected / unsure** with a
 short reason. It catches misheard transcriptions ("duck") and non-profane uses

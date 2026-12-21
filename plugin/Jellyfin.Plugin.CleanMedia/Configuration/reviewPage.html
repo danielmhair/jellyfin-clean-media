@@ -257,15 +257,19 @@
                             <div class="field">
                                 <label class="lab" for="CmClaudeVisionModel">Frame model (judges every sampled frame)</label>
                                 <select class="cminput" id="CmClaudeVisionModel">
-                                    <option value="claude-haiku-5-5">Haiku 5.5: about $0.40 a film</option>
-                                    <option value="claude-sonnet-5-5">Sonnet 5.5: about $5 a film</option>
+                                    <option value="claude-haiku-5-5">Haiku 5.5: about $0.60 a film (recommended)</option>
+                                    <option value="claude-sonnet-5-6">Sonnet 5.6: about $15 a film</option>
+                                    <option value="claude-opus-5-6">Opus 5.6: about $30 a film</option>
+                                    <option value="claude-sonnet-5-5">Sonnet 5.5 (previous): about $15 a film</option>
                                 </select>
                             </div>
                             <div class="field">
                                 <label class="lab" for="CmClaudeVerifyModel">Double-check model (re-checks only what was flagged)</label>
                                 <select class="cminput" id="CmClaudeVerifyModel">
-                                    <option value="claude-opus-5-5">Opus 5.5: most accurate</option>
-                                    <option value="claude-sonnet-5-5">Sonnet 5.5: about half the price</option>
+                                    <option value="claude-opus-5-6">Opus 5.6: most accurate</option>
+                                    <option value="claude-sonnet-5-6">Sonnet 5.6: about half the price</option>
+                                    <option value="claude-opus-5-5">Opus 5.5 (previous)</option>
+                                    <option value="claude-sonnet-5-5">Sonnet 5.5 (previous)</option>
                                 </select>
                             </div>
                             <div class="field" style="display:flex;gap:16px;flex-wrap:wrap;">
@@ -1651,7 +1655,7 @@
             : 'No key stored yet. Get one at console.anthropic.com. It is kept on the worker only.';
         page.querySelector('#CmVisionBackend').value = s.visionBackend || 'local';
         page.querySelector('#CmClaudeVisionModel').value = s.claudeVisionModel || 'claude-haiku-5-5';
-        page.querySelector('#CmClaudeVerifyModel').value = s.claudeVerifyModel || 'claude-opus-5-5';
+        page.querySelector('#CmClaudeVerifyModel').value = s.claudeVerifyModel || 'claude-opus-5-6';
         page.querySelector('#CmClaudeMaxUsd').value = s.claudeMaxUsdPerFilm != null ? s.claudeMaxUsdPerFilm : 3;
         page.querySelector('#CmClaudeConcurrency').value = s.claudeConcurrency || 8;
         updateMediaRootsWarning();

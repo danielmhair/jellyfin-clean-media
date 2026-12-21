@@ -3162,7 +3162,7 @@ D_render();
 // The Claude passes are opt-in and paid, so every button shows its estimated
 // price before it's pressed, and the bar polls fast (~1s) while a job runs so
 // progress, spend and the checker's verdicts appear live.
-function vmodel(m){return ({'claude-haiku-5-5':'Haiku 5.5','claude-sonnet-5-5':'Sonnet 5.5','claude-opus-5-5':'Opus 5.5'})[m]||m||'checker';}
+function vmodel(m){return ({'claude-haiku-5-5':'Haiku 5.5','claude-sonnet-5-5':'Sonnet 5.5','claude-opus-5-5':'Opus 5.5','claude-sonnet-5-6':'Sonnet 5.6','claude-opus-5-6':'Opus 5.6'})[m]||m||'checker';}
 function attr(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function vbadge(s){const v=s&&s.verification;if(!v)return '';
   const m={confirmed:['✓','vok'],rejected:['✗','vno'],unsure:['?','vmaybe']}[v.verdict]||['?','vmaybe'];

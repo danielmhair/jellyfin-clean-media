@@ -363,3 +363,41 @@ def test_spending_limit_holds_instead_of_retrying(monkeypatch):
     monkeypatch.setattr(cloud, "client", lambda: SimpleNamespace(messages=FakeMessages()))
     with pytest.raises(cloud.CloudNoCredit, match="spending limit"):
         cloud.ask_json(cloud.HAIKU, "sys", [{"type": "text", "text": "x"}], {"type": "object"})
+
+
+def _reply(stop_reason, *texts):
+    return SimpleNamespace(
+        stop_reason=stop_reason, model=cloud.OPUS,
+        usage=SimpleNamespace(input_tokens=10, output_tokens=10),
+        content=[SimpleNamespace(type="thinking", thinking="")]
+        + [SimpleNamespace(type="text", text=t) for t in texts],
+    )
+
+
+def _fake_beta(monkeypatch, reply):
+    sent = {}
+
+    def create(**kw):
+        sent.update(kw)
+        return reply
+
+    fake = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(create=create)))
+    monkeypatch.setattr(cloud, "client", lambda: fake)
+    return sent
+
+
+def test_thinking_models_get_room_to_think_and_the_last_text_is_read(monkeypatch):
+    sent = _fake_beta(monkeypatch, _reply("end_turn", '{"a": fal', '{"a": true}'))
+    out = cloud.ask_json(cloud.OPUS, "sys", [{"type": "text", "text": "x"}], {"type": "object"}, max_tokens=400)
+    assert out == {"a": True}
+    assert sent["max_tokens"] == 400 + cloud.THINKING_ROOM
+
+
+def test_an_answer_that_missed_the_schema_is_retried_not_read(monkeypatch):
+    _fake_beta(monkeypatch, _reply("schema_enforcement_failed", '{"a": true}'))
+    with pytest.raises(cloud.CloudTransient):
+        cloud.ask_json(cloud.OPUS, "sys", [{"type": "text", "text": "x"}], {"type": "object"})
+
+
+def test_every_selectable_model_has_a_price():
+    assert set(cloud.VISION_MODELS) | set(cloud.VERIFY_MODELS) <= set(cloud.PRICES)

@@ -91,7 +91,7 @@ class WorkerSettings(BaseModel):
     visionBackend: str = "local"
     claudeVisionModel: str = "claude-haiku-5-5"
     # The bigger model that re-checks only what the first pass flagged.
-    claudeVerifyModel: str = "claude-opus-5-5"
+    claudeVerifyModel: str = "claude-opus-5-6"
     # Parallel requests for a Claude pass. Requests are independent, so
     # this is what makes a film take minutes instead of a day.
     claudeConcurrency: int = 8

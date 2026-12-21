@@ -2,7 +2,7 @@
 
 The first passes are tuned for recall — a small vision model and a word
 list flag anything that might be a problem. This pass sends *only* those
-flagged items to a stronger model (Opus 5.5 by default):
+flagged items to a stronger model (Opus 5.6 by default):
 
 * a flagged **scene** goes out as three frames from across its span, with
   the first pass's reason and the film's guide notes;
@@ -124,7 +124,7 @@ class VerifyEngine(EngineAdapter):
             "categories": [],
             "actions": [],
             "options": {
-                "model": "checker model (default: settings claudeVerifyModel, Opus 5.5)",
+                "model": "checker model (default: settings claudeVerifyModel, Opus 5.6)",
                 "recheck": "bool — also re-check findings that already have a verdict",
             },
         }

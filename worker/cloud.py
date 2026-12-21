@@ -33,8 +33,12 @@ from typing import Any, Optional
 
 #: Model ids. Exact strings — never add a date suffix.
 HAIKU = "claude-haiku-5-5"
-SONNET = "claude-sonnet-5-5"
-OPUS = "claude-opus-5-5"
+SONNET = "claude-sonnet-5-6"
+OPUS = "claude-opus-5-6"
+#: The previous pair: still selectable, and what a declined 5.6 request may
+#: fall back to (so its reply must be priced too).
+SONNET_5_5 = "claude-sonnet-5-5"
+OPUS_5_5 = "claude-opus-5-5"
 
 #: USD per million tokens: (input, output, 5-minute cache write, cache read).
 #: Haiku 5.5's prices are for prompts up to 100K tokens; ours are ~2K.
@@ -43,11 +47,17 @@ PRICES: dict[str, tuple[float, float, float, float]] = {
     HAIKU: (0.10, 0.50, 0.125, 0.01),
     SONNET: (2.00, 10.00, 2.50, 0.10),
     OPUS: (4.00, 20.00, 5.00, 0.20),
+    SONNET_5_5: (2.00, 10.00, 2.50, 0.10),
+    OPUS_5_5: (4.00, 20.00, 5.00, 0.20),
 }
 
 #: Models a pass may be configured with, for the settings UI.
 VISION_MODELS = (HAIKU, SONNET, OPUS)
-VERIFY_MODELS = (OPUS, SONNET)
+VERIFY_MODELS = (OPUS, SONNET, OPUS_5_5, SONNET_5_5)
+
+#: Reply room added for a model that always thinks: thinking counts against
+#: max_tokens, so a limit sized for the answer alone cuts it off.
+THINKING_ROOM = 3000
 
 
 class CloudFatal(RuntimeError):
@@ -224,12 +234,12 @@ def ask_json(
                 output_config=output_config,
             )
         else:
-            # Opus/Sonnet 5.5 can't turn thinking off; effort controls depth.
+            # Opus/Sonnet can't turn thinking off; effort controls depth.
             # "default" fallbacks re-run a safety-classifier decline on a
             # model chosen by the API, inside the same call.
             resp = c.beta.messages.create(
                 model=model,
-                max_tokens=max_tokens,
+                max_tokens=max_tokens + THINKING_ROOM,
                 system=system_blocks,
                 messages=messages,
                 output_config=output_config,
@@ -275,9 +285,14 @@ def ask_json(
         meter.add(billed_model if billed_model in PRICES else model, resp.usage, refused)
     if refused:
         return None
-    text = next((b.text for b in resp.content if getattr(b, "type", "") == "text"), "")
     if resp.stop_reason == "max_tokens":
         raise CloudTransient(f"{model} ran out of room before answering")
+    if resp.stop_reason == "schema_enforcement_failed":
+        # 5.6 models can stop without matching the schema; the partial output
+        # may still parse, so never read it. Retried like any passing error.
+        raise CloudTransient(f"{model} did not produce a valid answer")
+    # The last text block: on 5.6 an earlier one can hold unfinished JSON.
+    text = next((b.text for b in reversed(resp.content) if getattr(b, "type", "") == "text"), "")
     try:
         return json.loads(text)
     except json.JSONDecodeError as exc:
@@ -292,8 +307,8 @@ def image_tokens(width: int, height: int) -> int:
     return -(-width // 28) * -(-height // 28)
 
 
-#: Average reply size for the per-frame JSON (measured shape: 9 short fields).
-FRAME_REPLY_TOKENS = 110
+#: Average reply size for the per-frame JSON (measured: 136-151 across models).
+FRAME_REPLY_TOKENS = 140
 #: Average thinking + answer for one checked scene / word batch at medium effort.
 VERIFY_SCENE_OUT = 700
 VERIFY_WORDS_OUT = 1200
