@@ -30,6 +30,26 @@ CLEAN_LABEL = "Clean"
 #: "Clean", "Clean 2" — the label of a copy we rendered, and which one it is.
 _CLEAN_LABEL_RE = re.compile(rf"^{re.escape(CLEAN_LABEL)}(?: (\d+))?$")
 #: The legacy ``cleaned/`` form: "Some Film (2010) (Clean)", "… (Clean 2)".
+#: Provider-ID tags media managers add to folder names, e.g.
+#: "Movie (2014) [imdbid-tt1234567]" or "{tmdb-123}". They're not part of the
+#: film's name, and the film file inside doesn't carry them.
+_PROVIDER_TAG_RE = re.compile(
+    r"\s*[\[{](?:imdbid|tmdbid|tvdbid|imdb|tmdb|tvdb)[-=][^\]}]*[\]}]", re.IGNORECASE
+)
+
+
+def movie_folder_name(folder: Path) -> str:
+    """A movie folder's name without provider-ID tags.
+
+    "Movie (2014) [imdbid-tt1234567]" -> "Movie (2014)", the name its film file
+    and clean copies actually use. Without this, renaming folders to include
+    IDs made every film look like it wasn't in its own folder (so a render
+    would go to a cleaned/ subfolder) and stopped existing clean copies being
+    recognised as copies.
+    """
+    return _PROVIDER_TAG_RE.sub("", folder.name).strip()
+
+
 _LEGACY_CLEAN_RE = re.compile(rf" \({re.escape(CLEAN_LABEL)}(?: (\d+))?\)$")
 
 
@@ -40,8 +60,11 @@ def _version_label(media: Path) -> Optional[str]:
     its name is the folder name followed by ``" - <label>"``; the label is what
     the player lists. ``Movie (2014)/Movie (2014) - Clean.mkv`` → ``"Clean"``.
     """
-    prefix = media.parent.name + " - "
-    return media.stem[len(prefix):] if media.stem.startswith(prefix) else None
+    for name in dict.fromkeys((media.parent.name, movie_folder_name(media.parent))):
+        prefix = name + " - "
+        if media.stem.startswith(prefix):
+            return media.stem[len(prefix):]
+    return None
 
 
 def clean_copy_variant(media: Path) -> Optional[int]:
@@ -105,10 +128,14 @@ def clean_output_path(media: Path, variant: int = 1) -> Path:
     # are already inside the family. (Only a *clean* label counts: in a flat
     # show folder, "Show - S01E01.mkv" is also folder-prefixed, and treating it
     # as a version would collide every episode onto one "Show - Clean.mkv".)
-    if media.stem == folder.name or (
+    base = movie_folder_name(folder)
+    if media.stem in (folder.name, base) or (
         is_clean_copy(media) and _version_label(media) is not None
     ):
-        return folder / f"{folder.name} - {label}{media.suffix}"
+        # Named after the film (the folder name minus any ID tag), the same
+        # as the film file itself.
+        name = folder.name if media.stem == folder.name else base
+        return folder / f"{name} - {label}{media.suffix}"
 
     # Flat layout. A legacy clean copy re-renders into its own folder, with its
     # old label stripped, so copies accumulate as siblings rather than nesting.

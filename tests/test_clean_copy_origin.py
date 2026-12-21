@@ -374,3 +374,20 @@ def test_overlapping_cuts_are_counted_once(tmp_path):
     assert cuts_of(clean) == [(600_000, 780_000)]        # 3 minutes, not 4
     assert merge_spans([(0, 10), (10, 20), (40, 50)]) == [(0, 20), (40, 50)]
     assert to_source_ms(1_800_000, cuts_of(clean)) == 1_980_000
+
+
+def test_movie_folders_with_provider_ids_keep_clean_copies_beside_the_film(tmp_path):
+    from worker.cleancopy import clean_output_path, is_clean_copy, movie_folder_name
+
+    folder = tmp_path / "Some Film (2010) [imdbid-tt0000001]"
+    folder.mkdir()
+    film = folder / "Some Film (2010).mkv"
+    copy = folder / "Some Film (2010) - Clean.mkv"
+    assert movie_folder_name(folder) == "Some Film (2010)"
+    assert clean_output_path(film) == copy
+    assert clean_output_path(film, 2) == folder / "Some Film (2010) - Clean 2.mkv"
+    assert is_clean_copy(copy) and not is_clean_copy(film)
+    assert clean_output_path(copy) == copy  # re-rendering a copy stays in the family
+    braces = tmp_path / "Other Film (2011) {tmdb-12345}"
+    braces.mkdir()
+    assert clean_output_path(braces / "Other Film (2011).mkv").parent == braces
