@@ -9,6 +9,14 @@
     "imageUrl": "",
     "versions": [
       {
+        "version": "0.2.43.0",
+        "changelog": "- A subtitle pass whose read of the film drops partway over the network (\"Error during demuxing: Invalid argument\") now retries instead of failing.",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://raw.githubusercontent.com/danielmhair/jellyfin-clean-media/main/plugin/releases/clean-media-0.2.43.0.zip",
+        "checksum": "d3ca09d6027644759bbd1f2d9eed559a",
+        "timestamp": "2026-12-21T15:46:12"
+      },
+      {
         "version": "0.2.42.0",
         "changelog": "- Movie folders renamed to include an ID tag, like \"Film (2014) [imdbid-tt1234567]\", work again: clean copies are still written beside the film as \"Film (2014) - Clean.mkv\" instead of into a cleaned/ subfolder, and existing clean copies are still recognised as copies rather than analysed as films.",
         "targetAbi": "10.11.0.0",
