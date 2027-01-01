@@ -1,6 +1,15 @@
 from pathlib import Path
 
-from worker.engines.subtitles import Cue, parse_srt, repair_mojibake, write_srt
+import pytest
+
+from worker.engines import vobsub
+from worker.engines.subtitles import (
+    Cue,
+    is_commentary_track,
+    parse_srt,
+    repair_mojibake,
+    write_srt,
+)
 from worker.engines.vobsub import _clean
 
 # Written as escapes, not literals, so no editor or tool can silently
@@ -87,3 +96,46 @@ def test_parsing_repairs_a_mojibake_srt(tmp_path):
 def test_srt_timestamp_format(tmp_path):
     path = write_srt([Cue(3_661_042, 3_662_000, "x")], tmp_path / "t.srt")
     assert "01:01:01,042 --> 01:01:02,000" in path.read_text(encoding="utf-8")
+
+
+def _tracks(*rows):
+    """(index, packets, bytes) rows -> the shape subtitle_packet_counts returns."""
+    return {
+        i: {"codec": "dvd_subtitle", "packets": n, "bytes": b, "language": "eng",
+            "commentary": False}
+        for i, n, b in rows
+    }
+
+
+@pytest.mark.parametrize("tracks, expected", [
+    # Counts from real discs. Trivia track ten times fuller than the dialogue:
+    (_tracks((4, 1095, 2598832), (7, 12570, 69702274)), 4),
+    # ...behind a leading track of thousands of blank frames:
+    (_tracks((3, 3606, 200988), (4, 1169, 2979576), (7, 11223, 40642104)), 4),
+    # Commentary fuller than the dialogue:
+    (_tracks((7, 881, 2241696), (10, 2104, 7078644)), 7),
+    (_tracks((7, 1866, 6034296), (8, 1377, 4434284), (12, 2321, 10050168)), 7),
+    # Dialogue sits between two forced tracks:
+    (_tracks((5, 12, 11948), (6, 1333, 3319768), (10, 12, 18636)), 6),
+    # A sizeable forced track first must not beat the dialogue:
+    (_tracks((5, 188, 476364), (8, 1854, 5028388)), 8),
+    # A short episode: nothing reaches feature length, so the fullest wins:
+    (_tracks((2, 60, 90000), (3, 240, 600000)), 3),
+])
+def test_dialogue_beats_commentary_trivia_and_blank_tracks(monkeypatch, tracks, expected):
+    monkeypatch.setattr(vobsub, "subtitle_packet_counts", lambda _p: tracks)
+    assert vobsub.find_image_subtitle_stream(Path("film.mkv")) == expected
+
+
+def test_track_labelled_commentary_is_never_read(monkeypatch):
+    tracks = _tracks((3, 2000, 6000000), (4, 1200, 3000000))
+    tracks[3]["commentary"] = True
+    monkeypatch.setattr(vobsub, "subtitle_packet_counts", lambda _p: tracks)
+    assert vobsub.find_image_subtitle_stream(Path("film.mkv")) == 4
+
+
+def test_commentary_labels_are_recognised():
+    assert is_commentary_track({"tags": {"title": "Director's Commentary"}})
+    assert is_commentary_track({"disposition": {"comment": 1}})
+    assert not is_commentary_track({"tags": {"title": "English (SDH)"}})
+    assert not is_commentary_track({})

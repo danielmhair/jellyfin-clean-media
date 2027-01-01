@@ -11,7 +11,10 @@ Two details make the difference between garbage and near-perfect output:
   and most of them are *forced* tracks holding only on-screen signage.
   One disc tested here has three: two with 12 packets and one with 1333.
   Picking by language alone lands on a forced track and silently yields
-  nothing.
+  nothing. Picking the *fullest* track is just as wrong: commentary and
+  pop-up trivia tracks are also tagged English and hold more entries than
+  the dialogue (1095 dialogue vs 12570 trivia on one disc). Discs put the
+  dialogue first, so the first substantial track wins.
 
 * Compositing. DVD subtitles are white glyphs with a black outline over a
   transparent background. Flattening onto white leaves hollow outlines that
@@ -30,7 +33,7 @@ import tempfile
 from pathlib import Path
 from typing import Callable, Optional
 
-from .subtitles import Cue
+from .subtitles import Cue, is_commentary_track
 
 IMAGE_SUB_CODECS = {"dvd_subtitle", "dvdsub", "hdmv_pgs_subtitle", "pgssub"}
 # Tesseract is materially more accurate on larger glyphs; DVD subs are 720x480.
@@ -39,6 +42,13 @@ MIN_CUE_MS = 300
 MAX_CUE_MS = 7000
 # Below this many packets a track is signage/forced, not dialogue.
 FORCED_TRACK_MAX_PACKETS = 50
+# A feature's dialogue runs to ~900+ entries, but a forced track can reach a
+# couple of hundred (foreign-language scenes). Tracks at or above this are
+# preferred; smaller ones are used only when nothing bigger exists.
+DIALOGUE_MIN_PACKETS = 300
+# A real subtitle bitmap is 1-5 KB. A track averaging less than this is blank
+# frames (one disc leads with 3606 of them at ~56 bytes each).
+BLANK_TRACK_MAX_BYTES = 150
 
 _OCR_FIXES = [
     (re.compile(r"(?<![A-Za-z0-9])[|l](?=['’]|\s)"), "I"),  # bar/l misread as I
@@ -62,8 +72,8 @@ def tesseract_path() -> Optional[str]:
     return None
 
 
-def _header_packet_count(tags: dict) -> Optional[int]:
-    """A track's packet count from the file header, when the muxer stored one.
+def _header_stat(tags: dict, name: str) -> Optional[int]:
+    """A track statistic from the file header, when the muxer stored one.
 
     MakeMKV and mkvmerge write ``NUMBER_OF_FRAMES`` (often with a language
     suffix, e.g. ``NUMBER_OF_FRAMES-eng``) for every track. Reading it costs
@@ -71,7 +81,7 @@ def _header_packet_count(tags: dict) -> Optional[int]:
     minutes for one film over a slow network share.
     """
     for key, value in (tags or {}).items():
-        if key.upper().startswith("NUMBER_OF_FRAMES"):
+        if key.upper().startswith(name):
             try:
                 return int(value)
             except (TypeError, ValueError):
@@ -79,8 +89,13 @@ def _header_packet_count(tags: dict) -> Optional[int]:
     return None
 
 
+def _header_packet_count(tags: dict) -> Optional[int]:
+    return _header_stat(tags, "NUMBER_OF_FRAMES")
+
+
 def subtitle_packet_counts(media_path: Path) -> dict[int, dict]:
-    """Per-subtitle-stream packet counts, codec and language.
+    """Per-subtitle-stream packet counts, size, codec, language and whether
+    the track is labelled as commentary.
 
     Header statistics first (instant); a full ``-count_packets`` read only
     when any subtitle track lacks them.
@@ -90,7 +105,8 @@ def subtitle_packet_counts(media_path: Path) -> dict[int, dict]:
         if count:
             cmd.append("-count_packets")
         cmd += [
-            "-show_entries", "stream=index,codec_name,nb_read_packets:stream_tags",
+            "-show_entries", "stream=index,codec_name,nb_read_packets:stream_tags"
+            ":stream_disposition=comment",
             "-of", "json", str(media_path),
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
@@ -108,16 +124,19 @@ def subtitle_packet_counts(media_path: Path) -> dict[int, dict]:
         out[stream["index"]] = {
             "codec": stream.get("codec_name"),
             "packets": int(counts.get(stream["index"]) or 0),
+            "bytes": _header_stat(stream.get("tags") or {}, "NUMBER_OF_BYTES"),
+            "commentary": is_commentary_track(stream),
             "language": (stream.get("tags") or {}).get("language", "").lower(),
         }
     return out
 
 
 def find_image_subtitle_stream(media_path: Path, language: str = "eng") -> Optional[int]:
-    """Pick the fullest image-based subtitle track in the requested language.
+    """Pick the dialogue track among the image-based subtitles.
 
-    Selection is by packet count, not stream order: forced tracks share the
-    same language tag and would otherwise win by appearing first.
+    The first substantial track in the requested language wins: forced and
+    blank tracks are skipped for being too small, and commentary or trivia
+    tracks lose by coming after the dialogue, however full they are.
     """
     streams = {
         index: info
@@ -130,10 +149,23 @@ def find_image_subtitle_stream(media_path: Path, language: str = "eng") -> Optio
         i: s for i, s in streams.items() if s["language"].startswith(language[:2])
     }
     pool = matching or streams
-    best = max(pool, key=lambda i: pool[i]["packets"])
-    if pool[best]["packets"] <= FORCED_TRACK_MAX_PACKETS:
-        return None  # only signage tracks present; nothing worth OCR-ing
-    return best
+
+    def blank(info: dict) -> bool:
+        size = info.get("bytes")
+        return size is not None and size < info["packets"] * BLANK_TRACK_MAX_BYTES
+
+    usable = [
+        i for i in sorted(pool)
+        if pool[i]["packets"] > FORCED_TRACK_MAX_PACKETS
+        and not pool[i].get("commentary")
+        and not blank(pool[i])
+    ]
+    if not usable:
+        return None  # only signage/commentary present; nothing worth OCR-ing
+    full = [i for i in usable if pool[i]["packets"] >= DIALOGUE_MIN_PACKETS]
+    if full:
+        return full[0]
+    return max(usable, key=lambda i: pool[i]["packets"])
 
 
 def subtitle_packet_times(media_path: Path, stream_index: int) -> list[tuple[int, int]]:

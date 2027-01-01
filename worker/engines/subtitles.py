@@ -27,12 +27,24 @@ class Cue:
     text: str
 
 
+_COMMENTARY_RE = re.compile(r"comment|trivia|pop-?up", re.IGNORECASE)
+
+
+def is_commentary_track(stream: dict) -> bool:
+    """Is this ffprobe stream labelled as commentary or trivia, not dialogue?"""
+    if (stream.get("disposition") or {}).get("comment"):
+        return True
+    tags = {k.lower(): str(v) for k, v in (stream.get("tags") or {}).items()}
+    return bool(_COMMENTARY_RE.search(tags.get("title", "")))
+
+
 def find_text_subtitle_stream(media_path: Path, language: str = "eng") -> Optional[int]:
     """Return the ffmpeg stream index of the best text subtitle track."""
     proc = subprocess.run(
         [
             "ffprobe", "-v", "error", "-select_streams", "s",
-            "-show_entries", "stream=index,codec_name:stream_tags=language,title",
+            "-show_entries", "stream=index,codec_name:stream_tags=language,title"
+            ":stream_disposition=comment",
             "-of", "json", str(media_path),
         ],
         capture_output=True, text=True, errors="replace",
@@ -40,7 +52,10 @@ def find_text_subtitle_stream(media_path: Path, language: str = "eng") -> Option
     if proc.returncode != 0:
         return None
     streams = json.loads(proc.stdout or "{}").get("streams", [])
-    candidates = [s for s in streams if s.get("codec_name") in TEXT_SUB_CODECS]
+    candidates = [
+        s for s in streams
+        if s.get("codec_name") in TEXT_SUB_CODECS and not is_commentary_track(s)
+    ]
     if not candidates:
         return None
     for s in candidates:
