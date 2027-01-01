@@ -74,7 +74,7 @@ def extract_srt(
 ) -> Path:
     """Copy a text subtitle track out to an .srt. Reads the whole film (the
     subtitle packets are spread through it), so it reports progress."""
-    from ..ffprogress import run_ffmpeg
+    from ..ffprogress import media_seconds, run_ffmpeg
 
     code, stderr = run_ffmpeg(
         ["ffmpeg", "-v", "error", "-y", "-i", str(media_path),
@@ -83,7 +83,35 @@ def extract_srt(
     )
     if code != 0 or not out_path.exists():
         raise RuntimeError(f"subtitle extraction failed:\n{stderr[-1000:]}")
+    try:
+        cues = parse_srt(out_path, strip_sound_cues=False)
+        check_read_complete(
+            max((c.startMs for c in cues), default=0), media_seconds(media_path), stderr
+        )
+    except RuntimeError:
+        out_path.unlink(missing_ok=True)  # never leave a partial file to be reused
+        raise
     return out_path
+
+
+#: The last subtitle of a fully read film lands well past this share of it, even
+#: with long credits. Anything less means the read was cut off.
+MIN_COVERAGE = 0.6
+_READ_ERROR_RE = re.compile(r"error during demuxing|i/o error|input/output error", re.IGNORECASE)
+
+
+def check_read_complete(last_ms: int, duration_s: float, stderr: str = "") -> None:
+    """Raise if a subtitle read stopped partway through the film.
+
+    ffmpeg can exit 0 after a network share drops, leaving a few lines (or
+    none) that look like a finished result.
+    """
+    if _READ_ERROR_RE.search(stderr or ""):
+        raise RuntimeError(f"subtitle read dropped partway:\n{stderr[-500:]}")
+    if duration_s > 0 and last_ms < duration_s * 1000 * MIN_COVERAGE:
+        raise RuntimeError(
+            f"subtitle read covered only {last_ms // 1000}s of a {duration_s:.0f}s film"
+        )
 
 
 def _ts_to_ms(stamp: str) -> int:
@@ -144,6 +172,7 @@ def write_srt(cues: list[Cue], path: Path) -> Path:
 def external_srt(media_path: Path) -> Optional[Path]:
     for suffix in (".en.srt", ".eng.srt", ".srt"):
         candidate = media_path.with_name(media_path.stem + suffix)
-        if candidate.exists():
+        # An empty file is a read that was cut off, not a film without dialogue.
+        if candidate.exists() and candidate.stat().st_size > 0:
             return candidate
     return None

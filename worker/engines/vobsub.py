@@ -33,7 +33,7 @@ import tempfile
 from pathlib import Path
 from typing import Callable, Optional
 
-from .subtitles import Cue, is_commentary_track
+from .subtitles import Cue, check_read_complete, is_commentary_track
 
 IMAGE_SUB_CODECS = {"dvd_subtitle", "dvdsub", "hdmv_pgs_subtitle", "pgssub"}
 # Tesseract is materially more accurate on larger glyphs; DVD subs are 720x480.
@@ -314,6 +314,10 @@ def ocr_subtitle_stream(
                 f"no subtitle bitmaps rendered from stream {stream_index}:\n"
                 f"{stderr_text[-800:]}"
             )
+        stamps = [p.stem.split("_")[1] for p in images]
+        check_read_complete(
+            max((int(s) for s in stamps if s.isdigit()), default=0), duration_s, stderr_text
+        )
 
         # Prepare every bitmap first (fast, OpenCV), then OCR the non-blank
         # ones in parallel: one Tesseract process per image, run one at a

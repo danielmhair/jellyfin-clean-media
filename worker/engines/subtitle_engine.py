@@ -122,11 +122,19 @@ class SubtitleEngine(EngineAdapter):
                 "whisper engine"
             )
         progress(0.15, f"OCR-ing image subtitle stream {image_stream}")
-        cues = ocr_subtitle_stream(
-            media_path,
-            image_stream,
-            lambda frac, stage: progress(0.15 + frac * 0.25, stage),
+        cues = retry_media_read(
+            lambda: ocr_subtitle_stream(
+                media_path,
+                image_stream,
+                lambda frac, stage: progress(0.15 + frac * 0.25, stage),
+            ),
+            transient=(RuntimeError,),
+            on_retry=lambda exc: progress(0.15, f"subtitle read dropped; retrying ({str(exc).splitlines()[0][:60]})"),
         )
+        if not cues:
+            raise RuntimeError(
+                "the subtitle images could not be read as text; use the whisper engine"
+            )
         out = media_path.with_name(f"{media_path.stem}.{language}.srt")
         write_srt(cues, out)
         progress(0.4, f"OCR produced {len(cues)} cues -> {out.name}")

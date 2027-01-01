@@ -2,9 +2,12 @@ from pathlib import Path
 
 import pytest
 
-from worker.engines import vobsub
+from worker import retry
+from worker.engines import subtitle_engine, vobsub
 from worker.engines.subtitles import (
     Cue,
+    check_read_complete,
+    external_srt,
     is_commentary_track,
     parse_srt,
     repair_mojibake,
@@ -139,3 +142,43 @@ def test_commentary_labels_are_recognised():
     assert is_commentary_track({"disposition": {"comment": 1}})
     assert not is_commentary_track({"tags": {"title": "English (SDH)"}})
     assert not is_commentary_track({})
+
+
+def test_a_read_that_stops_partway_is_an_error():
+    with pytest.raises(RuntimeError, match="covered only 140s"):
+        check_read_complete(140_574, 6560.0)
+    with pytest.raises(RuntimeError, match="dropped partway"):
+        check_read_complete(6_000_000, 6560.0, "Error during demuxing: Invalid argument")
+
+
+def test_a_complete_read_passes():
+    check_read_complete(5_900_000, 6560.0)  # the rest is credits
+    check_read_complete(5_900_000, 6560.0, "non monotonically increasing dts")
+    check_read_complete(0, 0.0)  # unknown duration: nothing to judge against
+
+
+def test_an_empty_saved_srt_is_ignored(tmp_path):
+    film = tmp_path / "Some Film (2010).mkv"
+    (tmp_path / "Some Film (2010).eng.srt").write_text("")
+    assert external_srt(film) is None
+    (tmp_path / "Some Film (2010).eng.srt").write_text("1\n")
+    assert external_srt(film) is not None
+
+
+def test_a_cut_off_ocr_read_is_retried_then_saved(monkeypatch, tmp_path):
+    film = tmp_path / "Some Film (2010).mkv"
+    film.write_bytes(b"x")
+    calls = []
+
+    def ocr(*_args):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("subtitle read covered only 140s of a 6560s film")
+        return [Cue(1000, 2000, "hello")]
+
+    monkeypatch.setattr(subtitle_engine, "find_text_subtitle_stream", lambda *_a: None)
+    monkeypatch.setattr(subtitle_engine, "find_image_subtitle_stream", lambda *_a: 4)
+    monkeypatch.setattr(subtitle_engine, "ocr_subtitle_stream", ocr)
+    monkeypatch.setattr(retry, "BACKOFFS_S", (0.0,))
+    cues, out = subtitle_engine.SubtitleEngine()._load_cues(film, "eng", lambda *_a: None)
+    assert len(calls) == 2 and [c.text for c in cues] == ["hello"] and out.stat().st_size > 0
