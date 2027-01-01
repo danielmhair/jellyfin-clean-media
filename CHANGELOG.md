@@ -11,6 +11,10 @@ New entries are added automatically by the release workflow from the notes in
 [Releases page](../../releases) and in `manifest.json`.
 
 <!-- releases -->
+## 0.2.48.0 — 2027-01-01
+
+A subtitle read that gets cut off by a network drive is now noticed and retried. Before, it could be saved as a finished result with few or no swear words found. Empty subtitle files left behind by this are ignored, so running the subtitle pass again on those films now works.
+
 ## 0.2.47.0 — 2027-01-01
 
 Swear words are now found from the film's dialogue subtitles on discs that also carry commentary or pop-up trivia subtitles. Before, the commentary or trivia could be read instead, so real swear words were missed and wrong ones were flagged. To redo a film that was affected, delete the saved `.eng.srt` file beside it and run its subtitle pass again.
