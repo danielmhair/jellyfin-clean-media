@@ -11,6 +11,10 @@ New entries are added automatically by the release workflow from the notes in
 [Releases page](../../releases) and in `manifest.json`.
 
 <!-- releases -->
+## 0.2.46.0 — 2027-01-01
+
+When your Claude account reaches its monthly spending limit, Claude work now pauses and waits for you to press Resume. Before, the limit could go unrecognised and every queued Claude job would fail one after another.
+
 ## 0.2.45.0 — 2026-12-21
 
 - Claude Opus 5.6 and Sonnet 5.6 can now be chosen on the Advanced tab, and Opus 5.6 is the default for double-checks and the missed-word sweep. If you already saved a double-check model, pick Opus 5.6 there to switch. The per-film prices shown next to each frame model now match measured costs: Haiku 5.5 stays the recommended choice for scanning frames.
