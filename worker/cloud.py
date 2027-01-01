@@ -255,6 +255,11 @@ def ask_json(
         msg = exc.message or str(exc)
         if "credit" in msg.lower() or "billing" in msg.lower():
             raise CloudNoCredit(f"Claude account has no credit left: {msg}") from exc
+        if "usage limits" in msg.lower():
+            # The organization's own monthly limit arrives as a plain 400
+            # ("You have reached your specified API usage limits. You will
+            # regain access on ..."), not as one of the 429s below.
+            raise CloudNoCredit(f"Claude spending limit reached: {msg}") from exc
         raise CloudFatal(f"Claude refused the request format: {msg}") from exc
     except _SPEND_LIMIT_ERRORS as exc:
         # The account's monthly spending limit (or a contract/linked-org

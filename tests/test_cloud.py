@@ -365,6 +365,36 @@ def test_spending_limit_holds_instead_of_retrying(monkeypatch):
         cloud.ask_json(cloud.HAIKU, "sys", [{"type": "text", "text": "x"}], {"type": "object"})
 
 
+@pytest.mark.parametrize("message, held", [
+    ("You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.", True),
+    ("output_config.format.schema: invalid schema", False),
+])
+def test_spending_limit_sent_as_a_400_holds(monkeypatch, message, held):
+    """Regression: the organization's monthly limit really arrives as a 400
+    invalid_request_error. It was taken for a malformed request, so queued
+    Claude jobs failed one after another instead of pausing. The visual pass
+    wraps the error, and the queue must still recognise it."""
+    import anthropic
+    import httpx2
+    from worker.queue import _no_credit
+
+    req = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    resp = httpx2.Response(400, request=req, json={"error": {"type": "invalid_request_error",
+                           "message": message}})
+
+    class FakeMessages:
+        def create(self, **kw):
+            raise anthropic.BadRequestError(f"400 {message}", response=resp, body=None)
+
+    monkeypatch.setattr(cloud, "client", lambda: SimpleNamespace(messages=FakeMessages()))
+    with pytest.raises(RuntimeError) as caught:
+        try:
+            cloud.ask_json(cloud.HAIKU, "sys", [{"type": "text", "text": "x"}], {"type": "object"})
+        except cloud.CloudFatal as fatal:
+            raise RuntimeError(f"stopped: {fatal} (progress saved)") from fatal
+    assert _no_credit(caught.value) is held
+
+
 def _reply(stop_reason, *texts):
     return SimpleNamespace(
         stop_reason=stop_reason, model=cloud.OPUS,
