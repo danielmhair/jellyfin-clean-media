@@ -9,6 +9,14 @@
     "imageUrl": "",
     "versions": [
       {
+        "version": "0.2.47.0",
+        "changelog": "Swear words are now found from the film's dialogue subtitles on discs that also carry commentary or pop-up trivia subtitles. Before, the commentary or trivia could be read instead, so real swear words were missed and wrong ones were flagged. To redo a film that was affected, delete the saved `.eng.srt` file beside it and run its subtitle pass again.",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://raw.githubusercontent.com/danielmhair/jellyfin-clean-media/main/plugin/releases/clean-media-0.2.47.0.zip",
+        "checksum": "f2a46c8c814d35afdf5f8e5097d422ae",
+        "timestamp": "2027-01-01T16:35:47"
+      },
+      {
         "version": "0.2.46.0",
         "changelog": "When your Claude account reaches its monthly spending limit, Claude work now pauses and waits for you to press Resume. Before, the limit could go unrecognised and every queued Claude job would fail one after another.",
         "targetAbi": "10.11.0.0",
